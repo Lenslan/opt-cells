@@ -7,11 +7,11 @@
 ## 主要功能
 
 - 支持命令行工具 `opt-cells`，也提供可复用的 Rust library pipeline。
-- 支持自定义 DSL 描述组合逻辑，包括标量/向量输入输出、位选择、动态下标 `bitmap[idx]`、向量比较（`== != < <= > >=`）、无符号算术（`+ - *`）、多 bit 赋值、中间信号和三目选择。
+- 支持自定义 DSL 描述组合逻辑，包括 `//` / `/* ... */` 注释、标量/向量输入输出、位选择、动态下标 `bitmap[idx]`、位拼接 `{a, b}` 与重复拼接 `{N{a, b}}`、向量比较（`== != < <= > >=`）、无符号算术（`+ - *`）、多 bit 赋值、多 bit 中间信号（支持按位/切片赋值）和三目选择。
 - 支持 TOML 单元库，cell 的逻辑函数复用同一套表达式语法。
 - 基于 AIG、k-cut 枚举、NPN canonical matching 和两阶段 DP covering 进行 cell 映射。
 - 严格区分“cell 内建反相”和“额外插入反相器”：额外反相必须由真实 `INV` cell 实现并计入 cell 数。
-- 输出 human-readable mapping report，包含 mapped netlist、ECO Tcl script 和 cell usage。
+- 输出 human-readable mapping report，包含 mapped netlist、ECO Tcl script 和 cell usage，也支持用 `-t, --tcl` 将纯 Tcl 脚本单独写入指定文件。
 - 新建的 cell 和 net 统一带 `eco_` 前缀，可用 `--prefix` 为每次运行追加自定义标记（`eco_<PREFIX>_`）。
 - cell 实例名只保留 cell 的功能码：`AO21D0BWP7T40P140` 的实例是 `eco_AO21_u0`。
 - 带有 unit tests、golden tests、property tests 和 GitHub Actions CI。
@@ -81,6 +81,7 @@ CLI 参数由 `clap` 生成，核心参数如下：
 | `<INPUT>` | DSL 输入文件路径；传 `-` 时从 stdin 读取 |
 | `-l, --library <FILE>` | TOML 单元库路径，默认是 `./lib/basic.toml` |
 | `-o, --output <FILE>` | 将报告写入文件，默认输出到 stdout |
+| `-t, --tcl <FILE>` | 将纯 Tcl 脚本写入指定文件（不影响 stdout / `-o` / `-q` 报告输出） |
 | `-q, --quiet` | 只输出总 cell 数摘要 |
 | `-p, --prefix <PREFIX>` | 自定义名称前缀：新建的 cell 和 net 由 `eco_*` 改为 `eco_<PREFIX>_*`；只能包含字母、数字和下划线 |
 | `-h, --help` | 显示帮助 |
@@ -138,6 +139,16 @@ cargo run -- tests/fixtures/inputs/nand.dsl `
   -o report.txt
 ```
 
+如果只需要把纯 Tcl 脚本部分单独落盘（不含报告标题和分隔线），使用 `-t, --tcl`：
+
+```powershell
+cargo run -- tests/fixtures/inputs/nand.dsl `
+  -l tests/fixtures/libs/basic.toml `
+  -q -t eco.tcl
+```
+
+`-t` 可与 `-o`、`-q`、`-p` 任意组合；上述命令会在 stdout 打印 `total cells: 1`，同时将纯 Tcl 命令写入 `eco.tcl`。
+
 ### 3. 只输出 cell 数
 
 ```powershell
@@ -194,6 +205,18 @@ connect_net     y                                      [get_pin eco_test_NAND2_u
 
 DSL 用来描述组合逻辑。所有声明必须出现在赋值语句之前。
 
+### 注释
+
+支持 C / Verilog 风格注释：
+
+```text
+// 单行注释，直到行尾
+/* 多行块注释，
+   不支持嵌套 */
+```
+
+注释可以出现在文件头尾、声明与语句之间以及表达式内部。
+
 ### 声明
 
 ```text
@@ -226,10 +249,11 @@ hit = bitmap[idx] & (cnt < 10);
 - 已声明的标量输出，例如 `y`
 - 已声明向量输出的某一位、某一段或整体，例如 `out_bus[0]`、`out_bus[3:2]`、`out_bus`
 - 未声明的中间信号，例如 `tmp = a & b;`、`t = a_bus + b_bus;`
+- 未声明多 bit 中间信号的位或切片，例如 `sum[4:0] = a[3:0] + b[3:0];`、`bus[0] = a; bus[3:1] = b[2:0];`
 
-未声明的名字第一次被赋值时会成为中间信号，位宽由右侧表达式决定（无位宽整数不会把它撑到 32 位：`t = a_bus + 1` 与 `a_bus` 同宽，`t = 5` 是 3 位）。多 bit 中间信号之后可以写 `t[3]`、`t[2:0]`。普通中间信号名主要用于后续表达式引用，不会默认出现在报告/Tcl 中；如果中间信号名以 `eco_` 开头，它会作为内部 net alias 出现在报告和 Tcl 中（多 bit 时每一位为 `eco_xxx[i]`）。
+未声明的名字若仅以整体赋值（不带下标），位宽由右侧表达式决定（无位宽整数不会把它撑到 32 位：`t = a_bus + 1` 与 `a_bus` 同宽，`t = 5` 是 3 位）；若在赋值左侧使用了 `[i]` 或 `[hi:lo]`，它的位宽范围由全部赋值语句中出现的最小到最大位下标决定，可按任意顺序分位/分片赋值，并显式指定上下文位宽（如 `sum[4:0] = a[3:0] + b[3:0];` 保留进位）。多 bit 中间信号之后可以写 `t[3]`、`t[2:0]` 或整体 `t`（引用尚未赋值的位会报错）。普通中间信号名主要用于后续表达式引用，不会默认出现在报告/Tcl 中；如果中间信号名以 `eco_` 开头，它会作为内部 net alias 出现在报告和 Tcl 中（多 bit 时每一位为 `eco_xxx[i]`）。
 
-同一个输出 bit 只能赋值一次，`input` 不能被赋值。
+同一个输出 bit 或中间信号 bit 只能赋值一次，`input` 不能被赋值。
 
 示例：
 
@@ -265,11 +289,13 @@ y = eco_ab | c;
 | `a == b`, `a != b` | 等值、不等比较，结果 1 bit |
 | `a & b`, `a ^ b`, `a \| b` | 按位 AND、XOR、OR |
 | `sel ? a : b` | mux，分支可以是多 bit |
+| `{a, b, 2'b01}` | 位拼接（高位在左、低位在右），要求操作数有显式位宽，支持嵌套 |
+| `{4{a}}`, `{2{a, b}}` | 重复拼接，重复次数为正整数常量（`>= 1`），支持嵌套 |
 | `(expr)` | 显式括号 |
 
 运算符优先级从高到低（同 Verilog）：
 
-1. 括号、常量、信号引用
+1. 括号、位拼接/重复拼接、常量、信号引用
 2. `!`、`~`
 3. `*`
 4. `+`、`-`
@@ -322,7 +348,8 @@ decoded = (state == 4'b0111);
 - 全部按无符号处理，没有有符号数和一元负号。
 - `?:` 的 selector 必须是 1 bit。
 - 动态下标只能作用在信号名上（`bitmap[idx]`），不能用于赋值左侧。
-- 不支持 `&&`、`||`、移位、拼接、缩位运算、always/case、寄存器、模块层次或其它 Verilog 语法。
+- 位拼接内不允许直接放无位宽整数（如 `{a, 0}`），需写显式位宽字面量（如 `{a, 1'b0}`）；赋值左侧暂不支持拼接。
+- 不支持 `&&`、`||`、移位、缩位运算、always/case、寄存器、模块层次或其它 Verilog 语法。
 
 ## 单元库格式
 
@@ -361,7 +388,7 @@ function = "S ? I1 : I0"
 
 - `function` 只能引用 `inputs` 中列出的 pin。
 - cell 输入数需要在 1 到 6 之间才能参与匹配。
-- `function` 中不允许使用向量字面量、bit select、算术或大小比较运算；整数常量只能是 `0` 和 `1`。
+- `function` 中不允许使用向量字面量、bit select、位拼接、算术或大小比较运算；整数常量只能是 `0` 和 `1`。
 - 重复 cell 名称会报错。
 - 空库会报错。
 
@@ -525,10 +552,10 @@ connect_net     y                                      [get_pin eco_AO21_u0/Z]
 
 ## Rust API
 
-除了 CLI，项目也暴露 `run_pipeline`：
+除了 CLI，项目也暴露 `run_pipeline` 和 `run_pipeline_detailed`：
 
 ```rust
-use opt_cells::{run_pipeline, RunInputs};
+use opt_cells::{run_pipeline, run_pipeline_detailed, RunInputs};
 
 let (report, display_names) = run_pipeline(RunInputs {
     input_path: "inline.dsl".to_string(),
@@ -536,6 +563,14 @@ let (report, display_names) = run_pipeline(RunInputs {
     library_path: "tests/fixtures/libs/basic.toml".to_string(),
     prefix: None, // Some("test".to_string()) 对应 CLI 的 --prefix test
 })?;
+
+let detailed = run_pipeline_detailed(RunInputs {
+    input_path: "inline.dsl".to_string(),
+    input_text: "input a, b; output y; y = !(a & b);".to_string(),
+    library_path: "tests/fixtures/libs/basic.toml".to_string(),
+    prefix: None,
+})?;
+// detailed.report / detailed.tcl / detailed.display_names / detailed.total_cells
 ```
 
 `prefix` 非法（为空或含字母、数字、下划线以外的字符）时返回 `OptCellsError::InvalidPrefix`。

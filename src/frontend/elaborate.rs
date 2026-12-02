@@ -777,10 +777,8 @@ mod tests {
             elab_err("input a[2:0], b[1:0]; output y; t[2:0] = a; t[3:2] = b; y = t[0];")
                 .contains("duplicate assignment")
         );
-        assert!(
-            elab_err("input a, b; output y; t = a; t[0] = b; y = t[0];")
-                .contains("duplicate assignment")
-        );
+        assert!(elab_err("input a, b; output y; t = a; t[0] = b; y = t[0];")
+            .contains("duplicate assignment"));
     }
 
     #[test]
