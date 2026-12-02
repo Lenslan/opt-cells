@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use opt_cells::cli::Args;
-use opt_cells::{run_pipeline, RunInputs};
+use opt_cells::{run_pipeline_detailed, RunInputs};
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -14,26 +14,30 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let result = run_pipeline(RunInputs {
+    let result = run_pipeline_detailed(RunInputs {
         input_path: name,
         input_text: text,
         library_path: args.library.clone(),
         prefix: args.prefix.clone(),
     });
     match result {
-        Ok((report_text, _display)) => {
+        Ok(output) => {
+            if let Some(tcl_path) = &args.tcl {
+                if let Err(e) = std::fs::write(tcl_path, &output.tcl) {
+                    eprintln!("error: failed to write '{}': {}", tcl_path, e);
+                    return ExitCode::from(1);
+                }
+            }
             let final_text = if args.quiet {
-                let n = report_text
-                    .lines()
-                    .find(|l| l.contains("Total cells used"))
-                    .and_then(|l| l.split(':').nth(1).map(|s| s.trim().to_string()))
-                    .unwrap_or_default();
-                format!("total cells: {}\n", n)
+                format!("total cells: {}\n", output.total_cells)
             } else {
-                report_text
+                output.report
             };
             if let Some(out_path) = &args.output {
-                std::fs::write(out_path, &final_text).expect("write");
+                if let Err(e) = std::fs::write(out_path, &final_text) {
+                    eprintln!("error: failed to write '{}': {}", out_path, e);
+                    return ExitCode::from(1);
+                }
             } else {
                 print!("{}", final_text);
             }

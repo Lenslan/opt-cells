@@ -18,6 +18,10 @@ pub struct Args {
     #[arg(short = 'o', long = "output")]
     pub output: Option<String>,
 
+    /// Write Tcl script to file.
+    #[arg(short = 't', long = "tcl")]
+    pub tcl: Option<String>,
+
     /// Only show cell-count summary.
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,

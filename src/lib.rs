@@ -19,7 +19,14 @@ pub struct RunInputs {
     pub prefix: Option<String>,
 }
 
-pub fn run_pipeline(inputs: RunInputs) -> Result<(String, HashMap<String, String>), OptCellsError> {
+pub struct RunOutput {
+    pub report: String,
+    pub tcl: String,
+    pub display_names: HashMap<String, String>,
+    pub total_cells: usize,
+}
+
+pub fn run_pipeline_detailed(inputs: RunInputs) -> Result<RunOutput, OptCellsError> {
     let name_prefix = report::name_prefix(inputs.prefix.as_deref())?;
     let prog = frontend::parser::parse_program(&inputs.input_text, &inputs.input_path)?;
     let elab = frontend::elaborate::elaborate(&prog, &inputs.input_path, &inputs.input_text)?;
@@ -34,7 +41,7 @@ pub fn run_pipeline(inputs: RunInputs) -> Result<(String, HashMap<String, String
             netlist = rewritten_netlist;
         }
     }
-    let report_string = report::render(&report::ReportInput {
+    let (report, tcl) = report::render_report_and_tcl(&report::ReportInput {
         aig: &aig,
         lib: &lib,
         netlist: &netlist,
@@ -44,5 +51,15 @@ pub fn run_pipeline(inputs: RunInputs) -> Result<(String, HashMap<String, String
         net_aliases: &elab.net_aliases,
         name_prefix: &name_prefix,
     });
-    Ok((report_string, elab.display_names))
+    Ok(RunOutput {
+        report,
+        tcl,
+        display_names: elab.display_names,
+        total_cells: netlist.total_cells,
+    })
+}
+
+pub fn run_pipeline(inputs: RunInputs) -> Result<(String, HashMap<String, String>), OptCellsError> {
+    let out = run_pipeline_detailed(inputs)?;
+    Ok((out.report, out.display_names))
 }

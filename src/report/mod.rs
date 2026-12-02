@@ -42,6 +42,10 @@ pub struct ReportInput<'a> {
 }
 
 pub fn render(r: &ReportInput) -> String {
+    render_report_and_tcl(r).0
+}
+
+pub fn render_report_and_tcl(r: &ReportInput) -> (String, String) {
     let mut out = String::new();
     let hdr = "=".repeat(63);
     let sep = "-".repeat(63);
@@ -103,13 +107,15 @@ pub fn render(r: &ReportInput) -> String {
         ));
     }
 
+    let tcl = render_tcl(r);
+
     out.push('\n');
     out.push_str(&sep);
     out.push('\n');
     out.push_str("  Tcl script\n");
     out.push_str(&sep);
     out.push('\n');
-    out.push_str(&render_tcl(r));
+    out.push_str(&tcl);
     out.push('\n');
     out.push_str(&sep);
     out.push('\n');
@@ -130,7 +136,7 @@ pub fn render(r: &ReportInput) -> String {
     }
     out.push_str(&hdr);
     out.push('\n');
-    out
+    (out, tcl)
 }
 
 pub fn render_tcl(r: &ReportInput) -> String {
@@ -671,5 +677,61 @@ mod tests {
         );
         assert!(tcl.contains("[get_pin eco_AN2_u0/Z]"), "{tcl}");
         assert!(tcl.contains("[get_pin eco_AN2_u1/Z]"), "{tcl}");
+    }
+
+    #[test]
+    fn render_report_and_tcl_matches_individual_renderers() {
+        let mut aig = Aig::new();
+        let a = aig.add_input("a");
+        let b = aig.add_input("b");
+        let ab = aig.and(a, b);
+        aig.add_output("y", ab.inv());
+        let lib = CellLib {
+            cells: vec![CellDecl {
+                id: CellId(0),
+                name: "NAND2".into(),
+                inputs: vec!["a".into(), "b".into()],
+                output_pin: "y".into(),
+                tt: Tt64(0x7),
+                n_inputs: 2,
+            }],
+            notes: vec![],
+        };
+        let netlist = MappedNetlist {
+            cells: vec![CellInstance {
+                uid: 0,
+                cell_id: CellId(0),
+                aig_node: ab.node,
+                pin_inputs: vec![
+                    PinInput {
+                        leaf: a.node,
+                        leaf_negated: false,
+                    },
+                    PinInput {
+                        leaf: b.node,
+                        leaf_negated: false,
+                    },
+                ],
+                output_negated: true,
+            }],
+            outputs: vec![("y".into(), ab.node, true)],
+            total_cells: 1,
+        };
+        let display: HashMap<String, String> = HashMap::new();
+        let aliases: HashMap<(NodeId, bool), String> = HashMap::new();
+        let input = ReportInput {
+            aig: &aig,
+            lib: &lib,
+            netlist: &netlist,
+            input_path: "inline.dsl",
+            library_path: "basic.toml",
+            display_names: &display,
+            net_aliases: &aliases,
+            name_prefix: "eco_",
+        };
+
+        let (report, tcl) = render_report_and_tcl(&input);
+        assert_eq!(report, render(&input));
+        assert_eq!(tcl, render_tcl(&input));
     }
 }
