@@ -202,6 +202,32 @@ impl Elaborator {
         Ok(l.width.max(r.width))
     }
 
+    fn concat_items_width(&self, items: &[Expr], span: Span) -> Result<u32, OptCellsError> {
+        let mut total = 0u32;
+        for item in items {
+            let t = self.ty(item)?;
+            if t.flex {
+                return Err(self.err(
+                    "unsized expression not allowed in concatenation; use a sized literal (e.g. 1'b0)",
+                    item.span(),
+                ));
+            }
+            total = total
+                .checked_add(t.width)
+                .ok_or_else(|| self.err("concatenation width overflow", span))?;
+        }
+        Ok(total)
+    }
+
+    fn eval_concat_items(&mut self, items: &[Expr]) -> Result<Vec<Edge>, OptCellsError> {
+        let mut bits = Vec::new();
+        for item in items.iter().rev() {
+            let iw = self.ty(item)?.width;
+            bits.extend(self.eval(item, iw)?);
+        }
+        Ok(bits)
+    }
+
     /// Type-check `e` (recursively) and return its type.
     fn ty(&self, e: &Expr) -> Result<Ty, OptCellsError> {
         match e {
@@ -281,6 +307,17 @@ impl Elaborator {
                     ));
                 }
                 Ok(t.join(f))
+            }
+            Expr::Concat { items, span } => Ok(Ty::sized(self.concat_items_width(items, *span)?)),
+            Expr::Repeat { count, items, span } => {
+                if *count == 0 {
+                    return Err(self.err("replication count must be at least 1", *span));
+                }
+                let unit_w = self.concat_items_width(items, *span)?;
+                let total = count
+                    .checked_mul(unit_w)
+                    .ok_or_else(|| self.err("replication width overflow", *span))?;
+                Ok(Ty::sized(total))
             }
         }
     }
@@ -400,6 +437,18 @@ impl Elaborator {
                     .zip(f)
                     .map(|(a, b)| bitvec::mux(&mut self.aig, s, a, b))
                     .collect())
+            }
+            Expr::Concat { items, .. } => {
+                let bits = self.eval_concat_items(items)?;
+                Ok(bitvec::resize(&self.aig, bits, w))
+            }
+            Expr::Repeat { count, items, .. } => {
+                let unit = self.eval_concat_items(items)?;
+                let mut bits = Vec::with_capacity(unit.len() * (*count as usize));
+                for _ in 0..*count {
+                    bits.extend_from_slice(&unit);
+                }
+                Ok(bitvec::resize(&self.aig, bits, w))
             }
         }
     }
@@ -755,5 +804,36 @@ mod tests {
             elab_err("input a[3:0]; output y; t[1:0] = a; y = t[0];").contains("width mismatch")
         );
         assert!(elab_err("input a; output y; t[0] = a; y = t[1];").contains("out of range"));
+    }
+
+    #[test]
+    fn concat_orders_msb_first() {
+        // y[1:0] = {1'b1, 1'b0} => y[0]=0, y[1]=1
+        let r = elab("output y[1:0]; y = {1'b1, 1'b0};");
+        let outs = r.aig.outputs();
+        assert_eq!(outs[0].1, r.aig.const0());
+        assert_eq!(outs[1].1, r.aig.const1());
+    }
+
+    #[test]
+    fn repeat_duplicates_inner_concat() {
+        // y[5:0] = {3{2'b10}} => 6'b101010
+        let r = elab("output y[5:0]; y = {3{2'b10}};");
+        let outs = r.aig.outputs();
+        let bits: Vec<bool> = outs.iter().map(|(_, e)| *e == r.aig.const1()).collect();
+        assert_eq!(bits, [false, true, false, true, false, true]);
+    }
+
+    #[test]
+    fn concat_rejects_unsized_literal_and_zero_repeat() {
+        assert!(elab_err("input a; output y[1:0]; y = {a, 0};").contains("unsized"));
+        assert!(elab_err("input a[3:0]; output y[4:0]; y = {1'b0, a + 1};").contains("unsized"));
+        assert!(elab_err("input a; output y; y = {0{a}};").contains("at least 1"));
+    }
+
+    #[test]
+    fn concat_allows_comparison_and_logical_not() {
+        let r = elab("input cnt[3:0], a; output y[2:0]; y = {cnt == 0, !a, cnt < 10};");
+        assert_eq!(r.aig.outputs().len(), 3);
     }
 }

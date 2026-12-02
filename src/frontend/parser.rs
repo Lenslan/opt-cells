@@ -100,7 +100,40 @@ pub fn expr_parser<'src>(
             .clone()
             .delimited_by(just('(').padded(), just(')').padded());
 
-        let primary = choice((parens, vec_lit, int_lit, signal_ref)).padded();
+        enum BraceBody {
+            Repeat(u32, Vec<Expr>),
+            Concat(Vec<Expr>),
+        }
+        let repeat_count = text::int(10).try_map(|s: &str, span| {
+            s.parse::<u32>()
+                .map_err(|_| Rich::custom(span, "replication count does not fit in 32 bits"))
+        });
+        let concat_items = expr
+            .clone()
+            .separated_by(just(',').padded())
+            .at_least(1)
+            .collect::<Vec<_>>();
+        let braces = choice((
+            repeat_count
+                .padded()
+                .then(
+                    concat_items
+                        .clone()
+                        .delimited_by(just('{').padded(), just('}').padded()),
+                )
+                .map(|(count, items)| BraceBody::Repeat(count, items)),
+            concat_items.map(BraceBody::Concat),
+        ))
+        .delimited_by(just('{').padded(), just('}').padded())
+        .map_with(|body, e| {
+            let span = to_span(e.span());
+            match body {
+                BraceBody::Repeat(count, items) => Expr::Repeat { count, items, span },
+                BraceBody::Concat(items) => Expr::Concat { items, span },
+            }
+        });
+
+        let primary = choice((parens, braces, vec_lit, int_lit, signal_ref)).padded();
 
         // unary: ! (logical) or ~ (bitwise)  (right-associative via recursive)
         let unary = recursive(|unary| {
@@ -798,5 +831,63 @@ y = a/*split*/&/*split*/b;
             }
             other => panic!("expected ParseDsl, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn concat_and_repeat_expressions() {
+        let e = parse("{a, b, 2'b01}");
+        match e {
+            Expr::Concat { items, .. } => assert_eq!(items.len(), 3),
+            other => panic!("expected Concat, got {other:?}"),
+        }
+
+        let e = parse("{4{a}}");
+        match e {
+            Expr::Repeat { count, items, .. } => {
+                assert_eq!(count, 4);
+                assert_eq!(items.len(), 1);
+            }
+            other => panic!("expected Repeat, got {other:?}"),
+        }
+
+        let e = parse("{2{a, b}}");
+        match e {
+            Expr::Repeat { count, items, .. } => {
+                assert_eq!(count, 2);
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("expected Repeat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_concat_and_sized_literal_first_item() {
+        // `{1'b0, a}` starts with a digit followed by `'` (not `{`) and must parse as Concat.
+        let e = parse("{1'b0, {2{a, b}}, c}");
+        match e {
+            Expr::Concat { items, .. } => {
+                assert_eq!(items.len(), 3);
+                assert!(matches!(items[0], Expr::Lit { .. }));
+                assert!(matches!(items[1], Expr::Repeat { count: 2, .. }));
+            }
+            other => panic!("expected Concat, got {other:?}"),
+        }
+
+        // Replication inside concat as first item
+        let e = parse("{{3{a}}, b}");
+        match e {
+            Expr::Concat { items, .. } => {
+                assert_eq!(items.len(), 2);
+                assert!(matches!(items[0], Expr::Repeat { count: 3, .. }));
+            }
+            other => panic!("expected Concat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_concat_and_trailing_comma_fail_to_parse() {
+        assert!(expr_parser().parse("{}").into_result().is_err());
+        assert!(expr_parser().parse("{a,}").into_result().is_err());
+        assert!(expr_parser().parse("{2{}}").into_result().is_err());
     }
 }

@@ -205,6 +205,7 @@ fn eval_expr_to_aig<'a>(
             let false_path = aig.and(s.inv(), f);
             Ok(aig.or(true_path, false_path))
         }
+        Concat { .. } | Repeat { .. } => Err("concatenation not allowed in cell function".into()),
     }
 }
 
@@ -328,5 +329,19 @@ function = "a & b & c & d"
         let lib = load_library(f.path().to_str().unwrap()).unwrap();
         // AND of 4 vars over k=4: only pattern 1111 (= 15) → bit 15 set → 0x8000
         assert_eq!(lib.cells[0].tt, Tt64(0x8000));
+    }
+
+    #[test]
+    fn rejects_concat_in_cell_function() {
+        let toml = r#"
+[[cell]]
+name = "X"
+inputs = ["a", "b"]
+output = "y"
+function = "{a, b}"
+"#;
+        let f = write_tmp(toml);
+        let err = load_library(f.path().to_str().unwrap()).unwrap_err();
+        assert!(format!("{}", err).contains("concatenation"));
     }
 }

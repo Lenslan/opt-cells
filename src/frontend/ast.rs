@@ -115,6 +115,17 @@ pub enum Expr {
         if_false: Box<Expr>,
         span: Span,
     },
+    /// Bit concatenation `{a, b, c}`, MSB first.
+    Concat {
+        items: Vec<Expr>,
+        span: Span,
+    },
+    /// Replication `{count{a, b}}`: repeat the inner concatenation `count` times.
+    Repeat {
+        count: u32,
+        items: Vec<Expr>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +170,9 @@ impl Expr {
             | Expr::Xor { span, .. }
             | Expr::Eq { span, .. }
             | Expr::Neq { span, .. }
-            | Expr::Mux { span, .. } => *span,
+            | Expr::Mux { span, .. }
+            | Expr::Concat { span, .. }
+            | Expr::Repeat { span, .. } => *span,
         }
     }
 }
