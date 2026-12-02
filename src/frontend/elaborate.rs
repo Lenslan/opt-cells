@@ -444,6 +444,38 @@ impl Elaborator {
         Ok(())
     }
 
+    /// Stage 1: pre-scan statements for undeclared signals assigned with bit/slice
+    /// selectors (`tmp[i] = ...` or `tmp[hi:lo] = ...`) and register each as a
+    /// vector intermediate spanning its `[max_hi:min_lo]` assigned bounds.
+    fn prescan_intermediates(&mut self, stmts: &[Stmt]) {
+        let mut bounds: HashMap<String, (u32, u32)> = HashMap::new();
+        for s in stmts {
+            let name = &s.lhs.name;
+            if self.decl_widths.contains_key(name) {
+                continue;
+            }
+            let Some(sel) = s.lhs.sel else {
+                continue;
+            };
+            let (lo, hi) = match sel {
+                BitSel::Index(i) => (i, i),
+                BitSel::Range { hi, lo } => (lo.min(hi), lo.max(hi)),
+            };
+            bounds
+                .entry(name.clone())
+                .and_modify(|(cur_lo, cur_hi)| {
+                    *cur_lo = (*cur_lo).min(lo);
+                    *cur_hi = (*cur_hi).max(hi);
+                })
+                .or_insert((lo, hi));
+        }
+        for (name, (lo, hi)) in bounds {
+            self.decl_widths
+                .insert(name.clone(), Width::Vector { hi, lo });
+            self.intermediates.insert(name);
+        }
+    }
+
     fn assign_stmt(&mut self, s: &Stmt) -> Result<(), OptCellsError> {
         let rhs_ty = self.ty(&s.rhs)?;
         let name = &s.lhs.name;
@@ -453,14 +485,9 @@ impl Elaborator {
         if self.inputs.contains(name) {
             return Err(self.err(format!("cannot assign to input '{}'", name), s.lhs.span));
         }
-        if self.intermediates.contains(name) {
-            return Err(self.err(
-                format!("duplicate assignment to intermediate signal '{}'", name),
-                s.lhs.span,
-            ));
-        }
+        let is_intermediate = self.intermediates.contains(name);
 
-        // (internal name, display label) of every output bit driven, LSB first.
+        // (internal name, display label) of every bit driven, LSB first.
         let targets: Vec<(String, String)> = match (target_w, s.lhs.sel) {
             (Width::Bit, None) => vec![(name.clone(), name.clone())],
             (Width::Bit, Some(_)) => {
@@ -492,6 +519,25 @@ impl Elaborator {
                 s.span,
             ));
         }
+
+        if is_intermediate {
+            if let Some((_, label)) = targets
+                .iter()
+                .find(|(internal, _)| self.signals.contains_key(internal))
+            {
+                return Err(self.err(
+                    format!("duplicate assignment to intermediate signal '{}'", label),
+                    s.lhs.span,
+                ));
+            }
+            let bits = self.eval(&s.rhs, lhs_width)?;
+            for ((internal, label), bit) in targets.into_iter().zip(bits) {
+                self.signals.insert(internal, bit);
+                self.record_net_alias(label, bit);
+            }
+            return Ok(());
+        }
+
         if let Some((_, label)) = targets
             .iter()
             .find(|(internal, _)| self.assigned_outputs.contains(internal))
@@ -536,6 +582,7 @@ pub fn elaborate(
             Decl::Output { name, width, span } => el.declare_output(name, *width, *span)?,
         }
     }
+    el.prescan_intermediates(&program.stmts);
     for s in &program.stmts {
         el.assign_stmt(s)?;
     }
@@ -630,5 +677,83 @@ mod tests {
         let mut labels: Vec<&str> = r.net_aliases.values().map(|s| s.as_str()).collect();
         labels.sort();
         assert_eq!(labels, ["eco_s[0]", "eco_s[1]"]);
+    }
+
+    #[test]
+    fn explicit_range_intermediate_preserves_carry() {
+        // tmp[4:0] evaluates a[3:0] + b[3:0] in 5-bit context so carry is kept in tmp[4].
+        let r = elab("input a[3:0], b[3:0]; output c; tmp[4:0] = a + b; c = tmp[4];");
+        assert_eq!(r.aig.outputs().len(), 1);
+        assert_ne!(r.aig.outputs()[0].1, r.aig.const0());
+    }
+
+    #[test]
+    fn split_bit_and_slice_intermediate_assignments() {
+        let r = elab(
+            "input a, b, c[1:0]; output y[3:0];
+             tmp[0] = a;
+             tmp[3:2] = c;
+             tmp[1] = tmp[0] ^ b;
+             y = tmp;",
+        );
+        assert_eq!(r.aig.outputs().len(), 4);
+    }
+
+    #[test]
+    fn single_bit_indexed_intermediate_works_as_whole_and_indexed() {
+        let r = elab("input a; output y, z; tmp[0] = a; y = tmp; z = tmp[0];");
+        assert_eq!(r.aig.outputs().len(), 2);
+    }
+
+    #[test]
+    fn eco_indexed_intermediate_records_per_bit_aliases() {
+        let r = elab(
+            "input a, b, c, d; output y;
+             eco_bus[0] = a & b;
+             eco_bus[1] = c | d;
+             y = eco_bus[0] ^ eco_bus[1];",
+        );
+        let mut labels: Vec<&str> = r.net_aliases.values().map(|s| s.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["eco_bus[0]", "eco_bus[1]"]);
+    }
+
+    #[test]
+    fn indexed_intermediate_errors_on_duplicate_or_overlapping_bits() {
+        assert!(
+            elab_err("input a, b; output y; t[0] = a; t[0] = b; y = t[0];")
+                .contains("duplicate assignment")
+        );
+        assert!(
+            elab_err("input a[2:0], b[1:0]; output y; t[2:0] = a; t[3:2] = b; y = t[0];")
+                .contains("duplicate assignment")
+        );
+        assert!(
+            elab_err("input a, b; output y; t = a; t[0] = b; y = t[0];")
+                .contains("duplicate assignment")
+        );
+    }
+
+    #[test]
+    fn indexed_intermediate_errors_on_unassigned_bit_or_gap() {
+        assert!(
+            elab_err("input a, b; output y[1:0]; t[0] = a; y = t; t[1] = b;")
+                .contains("used before assignment")
+        );
+        assert!(
+            elab_err("input a, b; output y[2:0]; t[0] = a; t[2] = b; y = t;")
+                .contains("used before assignment")
+        );
+        // Accessing only the assigned bits of a sparse intermediate is valid.
+        let r = elab("input a, b; output y; t[0] = a; t[2] = b; y = t[0] & t[2];");
+        assert_eq!(r.aig.outputs().len(), 1);
+    }
+
+    #[test]
+    fn indexed_intermediate_rejects_wider_rhs_and_out_of_range_read() {
+        assert!(
+            elab_err("input a[3:0]; output y; t[1:0] = a; y = t[0];").contains("width mismatch")
+        );
+        assert!(elab_err("input a; output y; t[0] = a; y = t[1];").contains("out of range"));
     }
 }
