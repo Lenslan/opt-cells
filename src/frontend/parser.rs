@@ -329,16 +329,70 @@ pub fn program_parser<'src>(
 ) -> impl Parser<'src, &'src str, Program, extra::Err<Rich<'src, char>>> + Clone {
     decl_parser()
         .then(stmt_parser().repeated().collect::<Vec<_>>())
+        .then_ignore(text::whitespace())
         .then_ignore(end())
         .map(|(decls, stmts)| Program { decls, stmts })
+}
+
+/// Replace `// ...` and `/* ... */` comments with ASCII spaces while preserving
+/// every `\r` and `\n` and exact byte length (including across multi-byte UTF-8
+/// comment text), so downstream parser spans index directly into `source`.
+fn strip_comments(source: &str, source_name: &str) -> Result<String, crate::error::OptCellsError> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(if bytes[i] == b'\r' { b'\r' } else { b' ' });
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                let b = bytes[i];
+                out.push(if b == b'\n' || b == b'\r' { b } else { b' ' });
+                i += 1;
+            }
+            if !closed {
+                return Err(crate::error::OptCellsError::ParseDsl {
+                    message: "unterminated block comment".into(),
+                    span: MySpan::new(start, start + 2),
+                    source_name: source_name.into(),
+                    source_text: source.into(),
+                });
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    // We only ever replace ASCII delimiters and whole comment runs (bounded by
+    // ASCII `//`, `/*`, `*/`, `\n`) with single-byte ASCII spaces.
+    Ok(String::from_utf8(out).expect("strip_comments preserves UTF-8"))
 }
 
 pub fn parse_program(
     source: &str,
     source_name: &str,
 ) -> Result<Program, crate::error::OptCellsError> {
-    program_parser()
-        .parse(source)
+    let cleaned = strip_comments(source, source_name)?;
+    let parsed = program_parser()
+        .parse(cleaned.as_str())
         .into_result()
         .map_err(|errs| {
             let first = errs.into_iter().next().unwrap();
@@ -348,7 +402,8 @@ pub fn parse_program(
                 source_name: source_name.into(),
                 source_text: source.into(),
             }
-        })
+        });
+    parsed
 }
 
 #[cfg(test)]
@@ -679,5 +734,69 @@ mod tests {
         let p = parse_full("input state[3:0]; output decoded; decoded = (state == 4'b0111);");
         assert_eq!(p.stmts.len(), 1);
         assert!(matches!(p.stmts[0].rhs, Expr::Eq { .. }));
+    }
+
+    #[test]
+    fn line_and_block_comments_are_ignored() {
+        let src = "\
+// leading comment
+input a, /* inline */ b; // trailing comment
+/* multi-line
+   block comment with 中文注释 */
+output y;
+y = a /* between tokens */ & b; // end without newline";
+        let p = parse_program(src, "comments.dsl").expect("parse failed");
+        assert_eq!(p.decls.len(), 3);
+        assert_eq!(p.stmts.len(), 1);
+        assert!(matches!(p.stmts[0].rhs, Expr::And { .. }));
+    }
+
+    #[test]
+    fn comment_delimiter_interactions_follow_c_rules() {
+        // `// /*` must not open a block comment; `/* // */` closes at `*/`.
+        let src = "\
+// /* not a block comment
+input a, b;
+/* // still inside block comment */
+output y;
+y = a/*split*/&/*split*/b;
+";
+        let p = parse_program(src, "mix.dsl").expect("parse failed");
+        assert_eq!(p.decls.len(), 3);
+        assert_eq!(p.stmts.len(), 1);
+    }
+
+    #[test]
+    fn comment_only_program_parses_as_empty() {
+        let p = parse_program("  // just a comment\n  /* and block */\n", "empty.dsl")
+            .expect("empty comment-only program should parse");
+        assert!(p.decls.is_empty());
+        assert!(p.stmts.is_empty());
+    }
+
+    #[test]
+    fn unterminated_block_comment_errors_at_opening_span() {
+        let src = "input a;\n/* never closed\noutput y;";
+        let err = parse_program(src, "bad.dsl").unwrap_err();
+        match err {
+            crate::error::OptCellsError::ParseDsl { message, span, .. } => {
+                assert!(message.contains("unterminated block comment"), "{message}");
+                assert_eq!(&src[span.as_range()], "/*");
+            }
+            other => panic!("expected ParseDsl, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_error_after_utf8_comment_keeps_exact_source_span() {
+        let src = "// 中文注释一行\n/* 第二行中文 */\ninput a; output y; y = @;";
+        let err = parse_program(src, "utf8.dsl").unwrap_err();
+        match err {
+            crate::error::OptCellsError::ParseDsl { span, .. } => {
+                let at_pos = src.find('@').unwrap();
+                assert_eq!(span.start, at_pos);
+            }
+            other => panic!("expected ParseDsl, got {other:?}"),
+        }
     }
 }
