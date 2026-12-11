@@ -6,55 +6,149 @@ fn to_span(r: SimpleSpan) -> MySpan {
     MySpan::new(r.start, r.end)
 }
 
+fn uint_parser<'src>() -> impl Parser<'src, &'src str, u32, extra::Err<Rich<'src, char>>> + Copy {
+    text::int(10).try_map(|s: &str, span| {
+        s.parse::<u32>()
+            .map_err(|_| Rich::custom(span, "integer literal does not fit in 32 bits"))
+    })
+}
+
+fn parse_vec_lit<'src>(
+    width_s: &str,
+    body: &str,
+    span: SimpleSpan,
+) -> Result<Expr, Rich<'src, char>> {
+    let width: u32 = width_s.parse().map_err(|_| {
+        Rich::custom(
+            span,
+            format!("vector literal width '{width_s}' does not fit in 32 bits"),
+        )
+    })?;
+    if width == 0 {
+        return Err(Rich::custom(
+            span,
+            "vector literal width must be at least 1",
+        ));
+    }
+    let mut chars = body.chars();
+    let Some(radix_ch) = chars.next() else {
+        return Err(Rich::custom(
+            span,
+            format!("missing radix and digits in vector literal '{width_s}''"),
+        ));
+    };
+    let (radix, radix_name) = match radix_ch {
+        'b' | 'B' => (2, "binary"),
+        'd' | 'D' => (10, "decimal"),
+        'h' | 'H' => (16, "hexadecimal"),
+        _ => {
+            return Err(Rich::custom(
+                span,
+                format!(
+                    "unsupported radix '{radix_ch}' in vector literal '{width_s}'{body}'; expected 'b', 'd', or 'h'"
+                ),
+            ));
+        }
+    };
+    let digits = chars.as_str();
+    if digits.is_empty() {
+        return Err(Rich::custom(
+            span,
+            format!("missing digits in {radix_name} literal '{width_s}'{radix_ch}'"),
+        ));
+    }
+    if let Some(bad) = digits.chars().find(|c| !c.is_digit(radix)) {
+        return Err(Rich::custom(
+            span,
+            format!("invalid {radix_name} digit '{bad}' in literal '{width_s}'{body}'"),
+        ));
+    }
+    let value = u64::from_str_radix(digits, radix).map_err(|_| {
+        Rich::custom(
+            span,
+            format!("vector literal '{width_s}'{body}' exceeds 64-bit value limit"),
+        )
+    })?;
+    if width < 64 && value >= (1u64 << width) {
+        return Err(Rich::custom(
+            span,
+            format!("value of literal '{width_s}'{body}' ({value}) does not fit in {width} bits"),
+        ));
+    }
+    Ok(Expr::Lit {
+        value: BitLiteral::Vector { width, value },
+        span: to_span(span),
+    })
+}
+
 pub fn expr_parser<'src>(
 ) -> impl Parser<'src, &'src str, Expr, extra::Err<Rich<'src, char>>> + Clone {
     recursive(|expr| {
         // unsigned integer (decimal)
-        let uint = text::int(10).map(|s: &str| s.parse::<u32>().unwrap());
+        let uint = uint_parser();
 
-        // vector literal: <width>'<radix><digits>
-        let vec_lit = text::int(10)
-            .then_ignore(just('\''))
-            .then(one_of("bhd"))
-            .then(
+        // numeric literal: either sized vector literal `<width>'<radix><digits>`
+        // or unsized decimal integer (rejecting trailing identifier chars like `0x10`, `123abc`)
+        #[derive(Clone)]
+        enum NumSuffix {
+            Sized(String),
+            InvalidTrailing(char, String),
+            None,
+        }
+        let number_lit = text::int(10)
+            .then(choice((
+                just('\'')
+                    .ignore_then(
+                        any()
+                            .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_')
+                            .repeated()
+                            .collect::<String>(),
+                    )
+                    .map(NumSuffix::Sized),
                 any()
-                    .filter(|c: &char| c.is_ascii_alphanumeric())
-                    .repeated()
-                    .at_least(1)
-                    .collect::<String>(),
-            )
-            .map_with(|((width_s, radix), digits): ((&str, char), String), e| {
-                let width: u32 = width_s.parse().unwrap();
-                let r = match radix {
-                    'b' => 2,
-                    'h' => 16,
-                    'd' => 10,
-                    _ => unreachable!(),
+                    .filter(|c: &char| c.is_ascii_alphabetic() || *c == '_')
+                    .then(
+                        any()
+                            .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_')
+                            .repeated()
+                            .collect::<String>(),
+                    )
+                    .map(|(first, rest)| NumSuffix::InvalidTrailing(first, rest)),
+                empty().to(NumSuffix::None),
+            )))
+            .validate(|(s, suffix): (&str, NumSuffix), e, emitter| {
+                let span = e.span();
+                let res = match suffix {
+                    NumSuffix::Sized(body) => parse_vec_lit(s, &body, span),
+                    NumSuffix::InvalidTrailing(first, rest) => Err(Rich::custom(
+                        span,
+                        format!("invalid number literal '{s}{first}{rest}'"),
+                    )),
+                    NumSuffix::None => s
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|v| *v <= u32::MAX as u64)
+                        .map(|v| Expr::Lit {
+                            value: BitLiteral::Unsized(v),
+                            span: to_span(span),
+                        })
+                        .ok_or_else(|| {
+                            Rich::custom(
+                                span,
+                                "unsized integer literal does not fit in 32 bits; use a sized literal",
+                            )
+                        }),
                 };
-                let value = u64::from_str_radix(&digits, r).unwrap();
-                Expr::Lit {
-                    value: BitLiteral::Vector { width, value },
-                    span: to_span(e.span()),
+                match res {
+                    Ok(expr) => expr,
+                    Err(err) => {
+                        emitter.emit(err);
+                        Expr::Lit {
+                            value: BitLiteral::Unsized(0),
+                            span: to_span(span),
+                        }
+                    }
                 }
-            });
-
-        // unsized decimal integer (0, 1, 10, ...): only when not followed by '
-        let int_lit = text::int(10)
-            .then_ignore(just('\'').not().rewind())
-            .try_map(|s: &str, span| {
-                s.parse::<u64>()
-                    .ok()
-                    .filter(|v| *v <= u32::MAX as u64)
-                    .map(|v| Expr::Lit {
-                        value: BitLiteral::Unsized(v),
-                        span: to_span(span),
-                    })
-                    .ok_or_else(|| {
-                        Rich::custom(
-                            span,
-                            "unsized integer literal does not fit in 32 bits; use a sized literal",
-                        )
-                    })
             });
 
         // select: [hi:lo] with integer bounds, or [expr]
@@ -133,7 +227,7 @@ pub fn expr_parser<'src>(
             }
         });
 
-        let primary = choice((parens, braces, vec_lit, int_lit, signal_ref)).padded();
+        let primary = choice((parens, braces, number_lit, signal_ref)).padded();
 
         // unary: ! (logical) or ~ (bitwise)  (right-associative via recursive)
         let unary = recursive(|unary| {
@@ -273,9 +367,7 @@ pub fn expr_parser<'src>(
 pub fn decl_parser<'src>(
 ) -> impl Parser<'src, &'src str, Vec<Decl>, extra::Err<Rich<'src, char>>> + Clone {
     let ident = text::ident().padded().map(|s: &str| s.to_string());
-    let uint = text::int(10)
-        .padded()
-        .map(|s: &str| s.parse::<u32>().unwrap());
+    let uint = uint_parser().padded();
 
     let width = uint
         .then_ignore(just(':').padded())
@@ -328,9 +420,7 @@ pub fn decl_parser<'src>(
 pub fn stmt_parser<'src>(
 ) -> impl Parser<'src, &'src str, Stmt, extra::Err<Rich<'src, char>>> + Clone {
     let ident = text::ident().padded().map(|s: &str| s.to_string());
-    let uint = text::int(10)
-        .padded()
-        .map(|s: &str| s.parse::<u32>().unwrap());
+    let uint = uint_parser().padded();
 
     // target: name, name[i] or name[hi:lo]
     let sel = uint
@@ -889,5 +979,80 @@ y = a/*split*/&/*split*/b;
         assert!(expr_parser().parse("{}").into_result().is_err());
         assert!(expr_parser().parse("{a,}").into_result().is_err());
         assert!(expr_parser().parse("{2{}}").into_result().is_err());
+    }
+
+    #[test]
+    fn vector_literal_accepts_uppercase_radix_and_wide_values() {
+        for (src, want_w, want_v) in [
+            ("4'B0101", 4, 0b0101),
+            ("8'Hff", 8, 0xFF),
+            ("6'D42", 6, 42),
+            ("64'hffffffffffffffff", 64, u64::MAX),
+            ("128'd0", 128, 0),
+        ] {
+            let e = parse(src);
+            match e {
+                Expr::Lit {
+                    value: BitLiteral::Vector { width, value },
+                    ..
+                } => assert_eq!((width, value), (want_w, want_v), "{src}"),
+                other => panic!("{src}: expected vector lit, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_number_literals_return_parse_errors_without_panicking() {
+        for (expr_src, expected_substr) in [
+            ("4'b15", "invalid binary digit '5'"),
+            ("4'b2", "invalid binary digit '2'"),
+            ("4'd9a", "invalid decimal digit 'a'"),
+            ("8'hZZ", "invalid hexadecimal digit 'Z'"),
+            ("4'b1_0", "invalid binary digit '_'"),
+            ("4'o7", "unsupported radix 'o'"),
+            ("4'x1", "unsupported radix 'x'"),
+            ("4'b", "missing digits"),
+            ("4'", "missing radix"),
+            ("0'b0", "width must be at least 1"),
+            ("4'b10101", "does not fit in 4 bits"),
+            ("4'd16", "does not fit in 4 bits"),
+            ("4'h1f", "does not fit in 4 bits"),
+            ("99999999999'b1", "does not fit in 32 bits"),
+            ("64'h10000000000000000", "exceeds 64-bit value limit"),
+            ("0x10", "invalid number literal '0x10'"),
+            ("123abc", "invalid number literal '123abc'"),
+            ("{4'b15, a}", "invalid binary digit '5'"),
+        ] {
+            let src = format!("input a; output y; y = {expr_src};");
+            let err = parse_program(&src, "bad_lit.dsl")
+                .expect_err(&format!("{expr_src} should fail to parse"));
+            match err {
+                crate::error::OptCellsError::ParseDsl { message, span, .. } => {
+                    assert!(
+                        message.contains(expected_substr),
+                        "{expr_src}: expected '{expected_substr}' in '{message}'"
+                    );
+                    assert!(span.end > span.start, "{expr_src}: empty span {span:?}");
+                }
+                other => panic!("{expr_src}: expected ParseDsl, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn integer_overflow_in_decl_stmt_and_index_returns_parse_error() {
+        for src in [
+            "input a[99999999999:0]; output y; y = 0;",
+            "input a[3:0]; output y[3:0]; y[99999999999] = a[0];",
+            "input a[3:0]; output y; y = a[99999999999];",
+            "input a[3:0]; output y; y = a[3:99999999999];",
+        ] {
+            let err = parse_program(src, "overflow.dsl")
+                .expect_err(&format!("{src} should fail to parse"));
+            assert!(
+                matches!(err, crate::error::OptCellsError::ParseDsl { .. }),
+                "{src}: expected ParseDsl, got {err:?}"
+            );
+        }
     }
 }

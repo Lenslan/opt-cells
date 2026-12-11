@@ -344,4 +344,21 @@ function = "{a, b}"
         let err = load_library(f.path().to_str().unwrap()).unwrap_err();
         assert!(format!("{}", err).contains("concatenation"));
     }
+
+    #[test]
+    fn rejects_invalid_vector_literal_in_cell_function_without_panicking() {
+        let toml = r#"
+[[cell]]
+name = "X"
+inputs = ["a"]
+output = "y"
+function = "a & 4'b15"
+"#;
+        let f = write_tmp(toml);
+        let err = load_library(f.path().to_str().unwrap()).unwrap_err();
+        assert!(
+            format!("{}", err).contains("invalid binary digit '5'"),
+            "{err}"
+        );
+    }
 }
