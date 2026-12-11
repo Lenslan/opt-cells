@@ -197,6 +197,56 @@ impl Elaborator {
         Ok(())
     }
 
+    fn range_width(&self, lo: u32, hi: u32, span: Span) -> Result<u32, OptCellsError> {
+        (hi - lo)
+            .checked_add(1)
+            .ok_or_else(|| self.err(format!("range [{}:{}] width overflow", hi, lo), span))
+    }
+
+    fn select_with_offset(&mut self, lo: u32, entries: &[Edge], idx_bits: &[Edge]) -> Edge {
+        if entries.is_empty() {
+            return self.aig.const0();
+        }
+        if lo == 0 {
+            return bitvec::select(&mut self.aig, entries, idx_bits);
+        }
+        if lo <= 64 {
+            let mut table = Vec::with_capacity(lo as usize + entries.len());
+            table.resize(lo as usize, self.aig.const0());
+            table.extend_from_slice(entries);
+            return bitvec::select(&mut self.aig, &table, idx_bits);
+        }
+        if idx_bits.len() < 64 && u64::from(lo) >= (1u64 << idx_bits.len()) {
+            return self.aig.const0();
+        }
+        let lo_bits = (u32::BITS - lo.leading_zeros()) as usize;
+        let w = idx_bits.len().max(lo_bits);
+        let idx_ext = bitvec::resize(&self.aig, idx_bits.to_vec(), w);
+        let lo_const = bitvec::constant(&self.aig, u64::from(lo), w);
+        let in_lo = bitvec::ult(&mut self.aig, &idx_ext, &lo_const).inv();
+        let shifted = bitvec::sub(&mut self.aig, &idx_ext, &lo_const);
+        let val = bitvec::select(&mut self.aig, entries, &shifted);
+        self.aig.and(in_lo, val)
+    }
+
+    fn check_assign_width(
+        &self,
+        lhs_width: u32,
+        rhs_ty: Ty,
+        span: Span,
+    ) -> Result<(), OptCellsError> {
+        if !rhs_ty.flex && rhs_ty.width > lhs_width {
+            return Err(self.err(
+                format!(
+                    "width mismatch: lhs is {} bits, rhs is {} bits",
+                    lhs_width, rhs_ty.width
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
     fn select_row_slice(
         &mut self,
         name: &str,
@@ -217,13 +267,14 @@ impl Elaborator {
             RowSel::Dynamic(r_idx) => {
                 let idx_w = self.ty(r_idx)?.width;
                 let idx_bits = self.eval(r_idx, idx_w)?;
-                let mut out = Vec::with_capacity((b_hi - b_lo + 1) as usize);
+                let slice_w = self.range_width(b_lo, b_hi, span)?;
+                let mut out = Vec::with_capacity(slice_w as usize);
                 for b in b_lo..=b_hi {
-                    let mut table = vec![self.aig.const0(); row_lo as usize];
+                    let mut entries = Vec::new();
                     for r in row_lo..=row_hi {
-                        table.push(self.get_bit_2d(name, r, b, span)?);
+                        entries.push(self.get_bit_2d(name, r, b, span)?);
                     }
-                    out.push(bitvec::select(&mut self.aig, &table, &idx_bits));
+                    out.push(self.select_with_offset(row_lo, &entries, &idx_bits));
                 }
                 Ok(out)
             }
@@ -387,13 +438,13 @@ impl Elaborator {
                         )),
                         Some(BitSel::Index(r)) => {
                             self.check_row_bounds(r, row_lo, row_hi, *span)?;
-                            Ok(Ty::sized(bit_hi - bit_lo + 1))
+                            Ok(Ty::sized(self.range_width(bit_lo, bit_hi, *span)?))
                         }
                     };
                 }
                 Ok(match self.resolve_sel(name, *sel, *span)? {
                     None => Ty::sized(1),
-                    Some((lo, hi)) => Ty::sized(hi - lo + 1),
+                    Some((lo, hi)) => Ty::sized(self.range_width(lo, hi, *span)?),
                 })
             }
             Expr::DynIndex { name, index, span } => {
@@ -413,7 +464,7 @@ impl Elaborator {
                     }
                     SignalShape::Array2D { bit_hi, bit_lo, .. } => {
                         self.ty(index)?;
-                        Ok(Ty::sized(bit_hi - bit_lo + 1))
+                        Ok(Ty::sized(self.range_width(bit_lo, bit_hi, *span)?))
                     }
                 }
             }
@@ -470,7 +521,7 @@ impl Elaborator {
                                 *span,
                             ));
                         }
-                        Ok(Ty::sized(h2 - l2 + 1))
+                        Ok(Ty::sized(self.range_width(l2, h2, *span)?))
                     }
                     ColSel::Dynamic(idx) => {
                         self.ty(idx)?;
@@ -607,12 +658,9 @@ impl Elaborator {
                     .resolve_sel(name, None, *span)?
                     .expect("ty() rejects dynamic index on scalars");
                 let bits = self.ref_bits(name, None, *span)?;
-                // table[j] = bit with declared index j; indices below `lo` read 0.
-                let mut table = vec![self.aig.const0(); lo as usize];
-                table.extend(bits);
                 let index_width = self.ty(index)?.width;
                 let index_bits = self.eval(index, index_width)?;
-                let bit = bitvec::select(&mut self.aig, &table, &index_bits);
+                let bit = self.select_with_offset(lo, &bits, &index_bits);
                 Ok(bitvec::resize(&self.aig, vec![bit], w))
             }
             Expr::Index2D {
@@ -660,11 +708,9 @@ impl Elaborator {
                             (bit_lo, bit_hi),
                             *span,
                         )?;
-                        let mut table = vec![self.aig.const0(); bit_lo as usize];
-                        table.extend(row_bits);
                         let c_w = self.ty(c_idx)?.width;
                         let c_bits = self.eval(c_idx, c_w)?;
-                        let bit = bitvec::select(&mut self.aig, &table, &c_bits);
+                        let bit = self.select_with_offset(bit_lo, &row_bits, &c_bits);
                         Ok(bitvec::resize(&self.aig, vec![bit], w))
                     }
                 }
@@ -814,7 +860,12 @@ impl Elaborator {
         }
 
         // Pass 1b: aggregate bounds separately for 2D arrays and 1D vectors.
-        let mut bounds_2d: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
+        struct Bounds2D {
+            row_lo: u32,
+            row_hi: u32,
+            bits: Option<(u32, u32)>,
+        }
+        let mut bounds_2d: HashMap<String, Bounds2D> = HashMap::new();
         let mut bounds_1d: HashMap<String, (u32, u32)> = HashMap::new();
         for s in stmts {
             let name = &s.lhs.name;
@@ -830,23 +881,33 @@ impl Elaborator {
                         };
                         bounds_2d
                             .entry(name.clone())
-                            .and_modify(|(r_lo, r_hi, cur_b_lo, cur_b_hi)| {
-                                *r_lo = (*r_lo).min(row);
-                                *r_hi = (*r_hi).max(row);
-                                *cur_b_lo = (*cur_b_lo).min(b_lo);
-                                *cur_b_hi = (*cur_b_hi).max(b_hi);
+                            .and_modify(|b| {
+                                b.row_lo = b.row_lo.min(row);
+                                b.row_hi = b.row_hi.max(row);
+                                b.bits = Some(match b.bits {
+                                    Some((cur_lo, cur_hi)) => (cur_lo.min(b_lo), cur_hi.max(b_hi)),
+                                    None => (b_lo, b_hi),
+                                });
                             })
-                            .or_insert((row, row, b_lo, b_hi));
+                            .or_insert(Bounds2D {
+                                row_lo: row,
+                                row_hi: row,
+                                bits: Some((b_lo, b_hi)),
+                            });
                     }
                     Some(LvalueSel::One(BitSel::Index(row))) => {
                         // Record row bound; inner bit bounds come from the Two assignment(s).
                         bounds_2d
                             .entry(name.clone())
-                            .and_modify(|(r_lo, r_hi, _, _)| {
-                                *r_lo = (*r_lo).min(row);
-                                *r_hi = (*r_hi).max(row);
+                            .and_modify(|b| {
+                                b.row_lo = b.row_lo.min(row);
+                                b.row_hi = b.row_hi.max(row);
                             })
-                            .or_insert((row, row, u32::MAX, 0));
+                            .or_insert(Bounds2D {
+                                row_lo: row,
+                                row_hi: row,
+                                bits: None,
+                            });
                     }
                     _ => {}
                 }
@@ -865,12 +926,15 @@ impl Elaborator {
             }
         }
 
-        for (name, (row_lo, row_hi, bit_lo, bit_hi)) in bounds_2d {
+        for (name, b) in bounds_2d {
+            let (bit_lo, bit_hi) = b
+                .bits
+                .expect("every 2D array in is_2d has at least one Two assignment");
             self.decl_shapes.insert(
                 name.clone(),
                 SignalShape::Array2D {
-                    row_hi,
-                    row_lo,
+                    row_hi: b.row_hi,
+                    row_lo: b.row_lo,
                     bit_hi,
                     bit_lo,
                 },
@@ -914,16 +978,8 @@ impl Elaborator {
                     BitSel::Range { hi, lo } => (row, lo.min(hi), lo.max(hi)),
                 },
             };
-            let lhs_width = hi - lo + 1;
-            if !rhs_ty.flex && rhs_ty.width > lhs_width {
-                return Err(self.err(
-                    format!(
-                        "width mismatch: lhs is {} bits, rhs is {} bits",
-                        lhs_width, rhs_ty.width
-                    ),
-                    s.span,
-                ));
-            }
+            let lhs_width = self.range_width(lo, hi, s.lhs.span)?;
+            self.check_assign_width(lhs_width, rhs_ty, s.span)?;
             for b in lo..=hi {
                 if self.signals_2d.contains_key(&(name.clone(), row, b)) {
                     return Err(self.err(
@@ -983,15 +1039,7 @@ impl Elaborator {
         };
 
         let lhs_width = targets.len() as u32;
-        if !rhs_ty.flex && rhs_ty.width > lhs_width {
-            return Err(self.err(
-                format!(
-                    "width mismatch: lhs is {} bits, rhs is {} bits",
-                    lhs_width, rhs_ty.width
-                ),
-                s.span,
-            ));
-        }
+        self.check_assign_width(lhs_width, rhs_ty, s.span)?;
 
         if is_intermediate {
             if let Some((_, label)) = targets
@@ -1457,5 +1505,108 @@ mod tests {
         let mut labels: Vec<&str> = r.net_aliases.values().map(|s| s.as_str()).collect();
         labels.sort();
         assert_eq!(labels, ["eco_mat[0][0]", "eco_mat[0][1]"]);
+    }
+
+    #[test]
+    fn array2d_extreme_bounds_overflow_and_large_offset() {
+        // Range width overflow (u32::MAX - 0 + 1) on unified bit bounds and explicit slice
+        assert!(elab_err(
+            "input a, b; output y;
+             arr[0][0] = a;
+             arr[1][4294967295] = b;
+             y = arr[0];"
+        )
+        .contains("width overflow"));
+        assert!(elab_err("output y; arr[0][4294967295:0] = 0; y = 0;").contains("width overflow"));
+
+        // Large row offset with narrow dynamic selector folds to const0 without OOM
+        let r_narrow = elab(
+            "input a, sel; output y;
+             arr[4294967295][0] = a;
+             y = arr[sel][0];",
+        );
+        assert_eq!(r_narrow.aig.outputs()[0].1, r_narrow.aig.const0());
+
+        // Large row offset with 32-bit dynamic selector succeeds without OOM and is non-const0
+        let r_wide = elab(
+            "input a, sel[31:0]; output y;
+             arr[4294967295][0] = a;
+             y = arr[sel][0];",
+        );
+        assert_ne!(r_wide.aig.outputs()[0].1, r_wide.aig.const0());
+
+        // Large column offset with narrow dynamic selector folds to const0 without OOM
+        let r_col = elab(
+            "input a, sel; output y;
+             arr[0][4294967295] = a;
+             y = arr[0][sel];",
+        );
+        assert_eq!(r_col.aig.outputs()[0].1, r_col.aig.const0());
+
+        // Large row offset (> 64) with reachable 8-bit dynamic selector succeeds and is non-const0
+        let r_off100 = elab(
+            "input a[1:0], b[1:0], sel[7:0]; output y[1:0];
+             arr[100][1:0] = a;
+             arr[101][1:0] = b;
+             y = arr[sel];",
+        );
+        assert_eq!(r_off100.aig.outputs().len(), 2);
+        assert_ne!(r_off100.aig.outputs()[0].1, r_off100.aig.const0());
+        assert_ne!(r_off100.aig.outputs()[1].1, r_off100.aig.const0());
+    }
+
+    #[test]
+    fn array2d_reversed_range_lhs_and_rhs() {
+        let r = elab("input a[2:0]; output y[2:0]; arr[0][1:3] = a; y = arr[0][1:3];");
+        assert_eq!(r.aig.outputs().len(), 3);
+        for (_, edge) in r.aig.outputs() {
+            assert_ne!(*edge, r.aig.const0());
+        }
+    }
+
+    #[test]
+    fn array2d_additional_error_paths() {
+        // Partial row read via dynamic column and via dynamic row + static bit
+        assert!(elab_err(
+            "input a[3:0], b[1:0], c_idx[1:0]; output y;
+             arr[0][3:0] = a; arr[1][1:0] = b; y = arr[1][c_idx];"
+        )
+        .contains("used before assignment"));
+        assert!(elab_err(
+            "input a[3:0], b[1:0], sel; output y;
+             arr[0][3:0] = a; arr[1][1:0] = b; y = arr[sel][2];"
+        )
+        .contains("used before assignment"));
+
+        // Static single-bracket OOB row read
+        assert!(
+            elab_err("input a[1:0]; output y[1:0]; arr[0][1:0] = a; y = arr[1];")
+                .contains("out of range")
+        );
+
+        // Undefined signal in Index2D
+        assert!(elab_err("output y; y = ghost[0][0];").contains("undefined signal"));
+
+        // 2D single-bit assignment width mismatch
+        assert!(
+            elab_err("input a[1:0]; output y; arr[0][0] = a; y = arr[0][0];")
+                .contains("width mismatch")
+        );
+
+        // 2D row as mux selector width > 1 and mux branch width mismatch with 2D rows
+        assert!(elab_err(
+            "input a[1:0], x, z; output y;
+             arr[0][1:0] = a; y = arr[0] ? x : z;"
+        )
+        .contains("mux selector must be 1 bit"));
+        assert!(elab_err(
+            "input a[1:0], b[2:0], s; output y[2:0];
+             arr[0][1:0] = a; y = s ? arr[0] : b;"
+        )
+        .contains("mux branch width mismatch"));
+
+        // Self-reference before assignment
+        assert!(elab_err("output y[1:0]; arr[0][1:0] = arr[0]; y = arr[0];")
+            .contains("used before assignment"));
     }
 }
