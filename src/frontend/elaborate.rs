@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::aig::{bitvec, Aig, Edge, NodeId};
 use crate::error::{OptCellsError, Span};
 use crate::frontend::ast::{
-    BinOp, BitLiteral, BitSel, Decl, Expr, LvalueSel, Program, Stmt, Width,
+    ArrayIndex, BinOp, BitLiteral, BitSel, ColSel, Decl, Expr, LvalueSel, Program, Stmt, Width,
 };
 
 #[derive(Debug)]
@@ -50,6 +50,44 @@ impl Ty {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalShape {
+    Bit,
+    Vector {
+        hi: u32,
+        lo: u32,
+    },
+    Array2D {
+        row_hi: u32,
+        row_lo: u32,
+        bit_hi: u32,
+        bit_lo: u32,
+    },
+}
+
+impl From<Width> for SignalShape {
+    fn from(w: Width) -> Self {
+        match w {
+            Width::Bit => SignalShape::Bit,
+            Width::Vector { hi, lo } => SignalShape::Vector { hi, lo },
+        }
+    }
+}
+
+enum RowSel<'a> {
+    Static(u32),
+    Dynamic(&'a Expr),
+}
+
+impl<'a> From<&'a ArrayIndex> for RowSel<'a> {
+    fn from(idx: &'a ArrayIndex) -> Self {
+        match idx {
+            ArrayIndex::Static(r) => RowSel::Static(*r),
+            ArrayIndex::Dynamic(e) => RowSel::Dynamic(e),
+        }
+    }
+}
+
 fn bit_key(name: &str, i: u32) -> String {
     format!("{}__{}", name, i)
 }
@@ -58,11 +96,16 @@ fn bit_label(name: &str, i: u32) -> String {
     format!("{}[{}]", name, i)
 }
 
+fn bit_label_2d(name: &str, r: u32, b: u32) -> String {
+    format!("{}[{}][{}]", name, r, b)
+}
+
 struct Elaborator {
     aig: Aig,
-    decl_widths: HashMap<String, Width>,
+    decl_shapes: HashMap<String, SignalShape>,
     inputs: HashSet<String>,
     signals: HashMap<String, Edge>,
+    signals_2d: HashMap<(String, u32, u32), Edge>,
     intermediates: HashSet<String>,
     /// Internal names of output bits that already have a driver.
     assigned_outputs: HashSet<String>,
@@ -83,10 +126,11 @@ impl Elaborator {
     }
 
     fn declare_input(&mut self, name: &str, w: Width, span: Span) -> Result<(), OptCellsError> {
-        if self.decl_widths.contains_key(name) {
+        if self.decl_shapes.contains_key(name) {
             return Err(self.err(format!("duplicate input declaration: {}", name), span));
         }
-        self.decl_widths.insert(name.to_string(), w);
+        self.decl_shapes
+            .insert(name.to_string(), SignalShape::from(w));
         self.inputs.insert(name.to_string());
         match w {
             Width::Bit => {
@@ -108,11 +152,82 @@ impl Elaborator {
     }
 
     fn declare_output(&mut self, name: &str, w: Width, span: Span) -> Result<(), OptCellsError> {
-        if self.decl_widths.contains_key(name) {
+        if self.decl_shapes.contains_key(name) {
             return Err(self.err(format!("duplicate declaration: {}", name), span));
         }
-        self.decl_widths.insert(name.to_string(), w);
+        self.decl_shapes
+            .insert(name.to_string(), SignalShape::from(w));
         Ok(())
+    }
+
+    fn get_bit_2d(
+        &self,
+        name: &str,
+        row: u32,
+        bit: u32,
+        span: Span,
+    ) -> Result<Edge, OptCellsError> {
+        self.signals_2d
+            .get(&(name.to_string(), row, bit))
+            .copied()
+            .ok_or_else(|| {
+                self.err(
+                    format!(
+                        "signal '{}' used before assignment",
+                        bit_label_2d(name, row, bit)
+                    ),
+                    span,
+                )
+            })
+    }
+
+    fn check_row_bounds(
+        &self,
+        row: u32,
+        row_lo: u32,
+        row_hi: u32,
+        span: Span,
+    ) -> Result<(), OptCellsError> {
+        if row < row_lo || row > row_hi {
+            return Err(self.err(
+                format!("row index {} out of range [{}:{}]", row, row_hi, row_lo),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn select_row_slice(
+        &mut self,
+        name: &str,
+        row_bounds: (u32, u32),
+        row: RowSel<'_>,
+        bit_bounds: (u32, u32),
+        span: Span,
+    ) -> Result<Vec<Edge>, OptCellsError> {
+        let (row_lo, row_hi) = row_bounds;
+        let (b_lo, b_hi) = bit_bounds;
+        match row {
+            RowSel::Static(r) => {
+                self.check_row_bounds(r, row_lo, row_hi, span)?;
+                (b_lo..=b_hi)
+                    .map(|b| self.get_bit_2d(name, r, b, span))
+                    .collect()
+            }
+            RowSel::Dynamic(r_idx) => {
+                let idx_w = self.ty(r_idx)?.width;
+                let idx_bits = self.eval(r_idx, idx_w)?;
+                let mut out = Vec::with_capacity((b_hi - b_lo + 1) as usize);
+                for b in b_lo..=b_hi {
+                    let mut table = vec![self.aig.const0(); row_lo as usize];
+                    for r in row_lo..=row_hi {
+                        table.push(self.get_bit_2d(name, r, b, span)?);
+                    }
+                    out.push(bitvec::select(&mut self.aig, &table, &idx_bits));
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Resolve `name` / `name[i]` / `name[hi:lo]` to the inclusive bit-index range
@@ -123,17 +238,17 @@ impl Elaborator {
         sel: Option<BitSel>,
         span: Span,
     ) -> Result<Option<(u32, u32)>, OptCellsError> {
-        let w = self
-            .decl_widths
+        let shape = self
+            .decl_shapes
             .get(name)
             .ok_or_else(|| self.err(format!("undefined signal '{}'", name), span))?;
-        match (*w, sel) {
-            (Width::Bit, None) => Ok(None),
-            (Width::Bit, Some(_)) => Err(self.err(
+        match (*shape, sel) {
+            (SignalShape::Bit, None) => Ok(None),
+            (SignalShape::Bit, Some(_)) => Err(self.err(
                 format!("signal '{}' is single-bit; cannot index", name),
                 span,
             )),
-            (Width::Vector { hi, lo }, sel) => {
+            (SignalShape::Vector { hi, lo }, sel) => {
                 let (lo, hi) = (lo.min(hi), lo.max(hi));
                 match sel {
                     None => Ok(Some((lo, hi))),
@@ -157,6 +272,10 @@ impl Elaborator {
                     }
                 }
             }
+            (SignalShape::Array2D { .. }, _) => Err(self.err(
+                format!("2D array '{}' cannot be resolved as 1D signal", name),
+                span,
+            )),
         }
     }
 
@@ -250,22 +369,114 @@ impl Elaborator {
                 }
                 Ok(Ty::sized(*width))
             }
-            Expr::Ref { name, sel, span } => Ok(match self.resolve_sel(name, *sel, *span)? {
-                None => Ty::sized(1),
-                Some((lo, hi)) => Ty::sized(hi - lo + 1),
-            }),
+            Expr::Ref { name, sel, span } => {
+                if let Some(SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                }) = self.decl_shapes.get(name).copied()
+                {
+                    return match *sel {
+                        None => {
+                            Err(self.err(format!("2D array '{}' requires an index", name), *span))
+                        }
+                        Some(BitSel::Range { .. }) => Err(self.err(
+                            format!("cannot slice outer dimension of 2D array '{}'", name),
+                            *span,
+                        )),
+                        Some(BitSel::Index(r)) => {
+                            self.check_row_bounds(r, row_lo, row_hi, *span)?;
+                            Ok(Ty::sized(bit_hi - bit_lo + 1))
+                        }
+                    };
+                }
+                Ok(match self.resolve_sel(name, *sel, *span)? {
+                    None => Ty::sized(1),
+                    Some((lo, hi)) => Ty::sized(hi - lo + 1),
+                })
+            }
             Expr::DynIndex { name, index, span } => {
-                if self.resolve_sel(name, None, *span)?.is_none() {
-                    return Err(self.err(
+                let shape = self
+                    .decl_shapes
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| self.err(format!("undefined signal '{}'", name), *span))?;
+                match shape {
+                    SignalShape::Bit => Err(self.err(
                         format!("signal '{}' is single-bit; cannot index", name),
                         *span,
-                    ));
+                    )),
+                    SignalShape::Vector { .. } => {
+                        self.ty(index)?;
+                        Ok(Ty::sized(1))
+                    }
+                    SignalShape::Array2D { bit_hi, bit_lo, .. } => {
+                        self.ty(index)?;
+                        Ok(Ty::sized(bit_hi - bit_lo + 1))
+                    }
                 }
-                self.ty(index)?;
-                Ok(Ty::sized(1))
             }
-            Expr::Index2D { span, .. } => {
-                Err(self.err("2D array indexing not yet implemented", *span))
+            Expr::Index2D {
+                name,
+                row,
+                col,
+                span,
+            } => {
+                let shape = self
+                    .decl_shapes
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| self.err(format!("undefined signal '{}'", name), *span))?;
+                let SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                } = shape
+                else {
+                    return Err(self.err(
+                        format!(
+                            "signal '{}' is not a 2D array; cannot use 2D indexing",
+                            name
+                        ),
+                        *span,
+                    ));
+                };
+                match row {
+                    ArrayIndex::Static(r) => self.check_row_bounds(*r, row_lo, row_hi, *span)?,
+                    ArrayIndex::Dynamic(idx) => {
+                        self.ty(idx)?;
+                    }
+                }
+                match col {
+                    ColSel::Bit(b) => {
+                        if *b < bit_lo || *b > bit_hi {
+                            return Err(self.err(
+                                format!("bit index {} out of range [{}:{}]", b, bit_hi, bit_lo),
+                                *span,
+                            ));
+                        }
+                        Ok(Ty::sized(1))
+                    }
+                    ColSel::Range { hi, lo } => {
+                        let (l2, h2) = ((*lo).min(*hi), (*lo).max(*hi));
+                        if l2 < bit_lo || h2 > bit_hi {
+                            return Err(self.err(
+                                format!(
+                                    "slice [{}:{}] out of range [{}:{}]",
+                                    h2, l2, bit_hi, bit_lo
+                                ),
+                                *span,
+                            ));
+                        }
+                        Ok(Ty::sized(h2 - l2 + 1))
+                    }
+                    ColSel::Dynamic(idx) => {
+                        self.ty(idx)?;
+                        Ok(Ty::sized(1))
+                    }
+                }
             }
             Expr::Not { inner, .. } => {
                 self.ty(inner)?;
@@ -353,10 +564,45 @@ impl Elaborator {
                 Ok(bitvec::resize(&self.aig, sized, w))
             }
             Expr::Ref { name, sel, span } => {
+                if let Some(SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                }) = self.decl_shapes.get(name).copied()
+                {
+                    let Some(BitSel::Index(r)) = *sel else {
+                        unreachable!("ty() rejects bare or outer-sliced 2D array ref");
+                    };
+                    let bits = self.select_row_slice(
+                        name,
+                        (row_lo, row_hi),
+                        RowSel::Static(r),
+                        (bit_lo, bit_hi),
+                        *span,
+                    )?;
+                    return Ok(bitvec::resize(&self.aig, bits, w));
+                }
                 let bits = self.ref_bits(name, *sel, *span)?;
                 Ok(bitvec::resize(&self.aig, bits, w))
             }
             Expr::DynIndex { name, index, span } => {
+                if let Some(SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                }) = self.decl_shapes.get(name).copied()
+                {
+                    let bits = self.select_row_slice(
+                        name,
+                        (row_lo, row_hi),
+                        RowSel::Dynamic(index),
+                        (bit_lo, bit_hi),
+                        *span,
+                    )?;
+                    return Ok(bitvec::resize(&self.aig, bits, w));
+                }
                 let (lo, _) = self
                     .resolve_sel(name, None, *span)?
                     .expect("ty() rejects dynamic index on scalars");
@@ -369,8 +615,59 @@ impl Elaborator {
                 let bit = bitvec::select(&mut self.aig, &table, &index_bits);
                 Ok(bitvec::resize(&self.aig, vec![bit], w))
             }
-            Expr::Index2D { span, .. } => {
-                Err(self.err("2D array indexing not yet implemented", *span))
+            Expr::Index2D {
+                name,
+                row,
+                col,
+                span,
+            } => {
+                let Some(SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                }) = self.decl_shapes.get(name).copied()
+                else {
+                    unreachable!("ty() validates 2D array target");
+                };
+                match col {
+                    ColSel::Bit(b) => {
+                        let bits = self.select_row_slice(
+                            name,
+                            (row_lo, row_hi),
+                            row.into(),
+                            (*b, *b),
+                            *span,
+                        )?;
+                        Ok(bitvec::resize(&self.aig, bits, w))
+                    }
+                    ColSel::Range { hi, lo } => {
+                        let (l2, h2) = ((*lo).min(*hi), (*lo).max(*hi));
+                        let bits = self.select_row_slice(
+                            name,
+                            (row_lo, row_hi),
+                            row.into(),
+                            (l2, h2),
+                            *span,
+                        )?;
+                        Ok(bitvec::resize(&self.aig, bits, w))
+                    }
+                    ColSel::Dynamic(c_idx) => {
+                        let row_bits = self.select_row_slice(
+                            name,
+                            (row_lo, row_hi),
+                            row.into(),
+                            (bit_lo, bit_hi),
+                            *span,
+                        )?;
+                        let mut table = vec![self.aig.const0(); bit_lo as usize];
+                        table.extend(row_bits);
+                        let c_w = self.ty(c_idx)?.width;
+                        let c_bits = self.eval(c_idx, c_w)?;
+                        let bit = bitvec::select(&mut self.aig, &table, &c_bits);
+                        Ok(bitvec::resize(&self.aig, vec![bit], w))
+                    }
+                }
             }
             Expr::Not { inner, .. } => {
                 let truth = self.eval_bool(inner)?;
@@ -481,13 +778,13 @@ impl Elaborator {
         let bits = self.eval(&s.rhs, width)?;
         self.intermediates.insert(name.clone());
         if width == 1 {
-            self.decl_widths.insert(name.clone(), Width::Bit);
+            self.decl_shapes.insert(name.clone(), SignalShape::Bit);
             self.signals.insert(name.clone(), bits[0]);
             self.record_net_alias(name.clone(), bits[0]);
         } else {
-            self.decl_widths.insert(
+            self.decl_shapes.insert(
                 name.clone(),
-                Width::Vector {
+                SignalShape::Vector {
                     hi: width - 1,
                     lo: 0,
                 },
@@ -501,34 +798,88 @@ impl Elaborator {
         Ok(())
     }
 
-    /// Stage 1: pre-scan statements for undeclared signals assigned with bit/slice
-    /// selectors (`tmp[i] = ...` or `tmp[hi:lo] = ...`) and register each as a
-    /// vector intermediate spanning its `[max_hi:min_lo]` assigned bounds.
+    /// Stage 1: pre-scan statements for undeclared signals assigned with 1D or 2D
+    /// indexed selectors and register each as a `Vector` or `Array2D` intermediate.
     fn prescan_intermediates(&mut self, stmts: &[Stmt]) {
-        let mut bounds: HashMap<String, (u32, u32)> = HashMap::new();
+        // Pass 1a: identify undeclared names that appear with 2D LHS selectors.
+        let mut is_2d: HashSet<String> = HashSet::new();
         for s in stmts {
             let name = &s.lhs.name;
-            if self.decl_widths.contains_key(name) {
+            if self.decl_shapes.contains_key(name) {
                 continue;
             }
-            let Some(LvalueSel::One(sel)) = s.lhs.sel else {
-                continue;
-            };
-            let (lo, hi) = match sel {
-                BitSel::Index(i) => (i, i),
-                BitSel::Range { hi, lo } => (lo.min(hi), lo.max(hi)),
-            };
-            bounds
-                .entry(name.clone())
-                .and_modify(|(cur_lo, cur_hi)| {
-                    *cur_lo = (*cur_lo).min(lo);
-                    *cur_hi = (*cur_hi).max(hi);
-                })
-                .or_insert((lo, hi));
+            if matches!(s.lhs.sel, Some(LvalueSel::Two { .. })) {
+                is_2d.insert(name.clone());
+            }
         }
-        for (name, (lo, hi)) in bounds {
-            self.decl_widths
-                .insert(name.clone(), Width::Vector { hi, lo });
+
+        // Pass 1b: aggregate bounds separately for 2D arrays and 1D vectors.
+        let mut bounds_2d: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
+        let mut bounds_1d: HashMap<String, (u32, u32)> = HashMap::new();
+        for s in stmts {
+            let name = &s.lhs.name;
+            if self.decl_shapes.contains_key(name) {
+                continue;
+            }
+            if is_2d.contains(name) {
+                match s.lhs.sel {
+                    Some(LvalueSel::Two { row, col }) => {
+                        let (b_lo, b_hi) = match col {
+                            BitSel::Index(b) => (b, b),
+                            BitSel::Range { hi, lo } => (lo.min(hi), lo.max(hi)),
+                        };
+                        bounds_2d
+                            .entry(name.clone())
+                            .and_modify(|(r_lo, r_hi, cur_b_lo, cur_b_hi)| {
+                                *r_lo = (*r_lo).min(row);
+                                *r_hi = (*r_hi).max(row);
+                                *cur_b_lo = (*cur_b_lo).min(b_lo);
+                                *cur_b_hi = (*cur_b_hi).max(b_hi);
+                            })
+                            .or_insert((row, row, b_lo, b_hi));
+                    }
+                    Some(LvalueSel::One(BitSel::Index(row))) => {
+                        // Record row bound; inner bit bounds come from the Two assignment(s).
+                        bounds_2d
+                            .entry(name.clone())
+                            .and_modify(|(r_lo, r_hi, _, _)| {
+                                *r_lo = (*r_lo).min(row);
+                                *r_hi = (*r_hi).max(row);
+                            })
+                            .or_insert((row, row, u32::MAX, 0));
+                    }
+                    _ => {}
+                }
+            } else if let Some(LvalueSel::One(sel)) = s.lhs.sel {
+                let (lo, hi) = match sel {
+                    BitSel::Index(i) => (i, i),
+                    BitSel::Range { hi, lo } => (lo.min(hi), lo.max(hi)),
+                };
+                bounds_1d
+                    .entry(name.clone())
+                    .and_modify(|(cur_lo, cur_hi)| {
+                        *cur_lo = (*cur_lo).min(lo);
+                        *cur_hi = (*cur_hi).max(hi);
+                    })
+                    .or_insert((lo, hi));
+            }
+        }
+
+        for (name, (row_lo, row_hi, bit_lo, bit_hi)) in bounds_2d {
+            self.decl_shapes.insert(
+                name.clone(),
+                SignalShape::Array2D {
+                    row_hi,
+                    row_lo,
+                    bit_hi,
+                    bit_lo,
+                },
+            );
+            self.intermediates.insert(name);
+        }
+        for (name, (lo, hi)) in bounds_1d {
+            self.decl_shapes
+                .insert(name.clone(), SignalShape::Vector { hi, lo });
             self.intermediates.insert(name);
         }
     }
@@ -536,26 +887,82 @@ impl Elaborator {
     fn assign_stmt(&mut self, s: &Stmt) -> Result<(), OptCellsError> {
         let rhs_ty = self.ty(&s.rhs)?;
         let name = &s.lhs.name;
-        let Some(target_w) = self.decl_widths.get(name).copied() else {
-            return self.define_intermediate(s, rhs_ty);
-        };
         if self.inputs.contains(name) {
             return Err(self.err(format!("cannot assign to input '{}'", name), s.lhs.span));
         }
+        let Some(target_shape) = self.decl_shapes.get(name).copied() else {
+            return self.define_intermediate(s, rhs_ty);
+        };
+
+        if let SignalShape::Array2D { bit_hi, bit_lo, .. } = target_shape {
+            let (row, lo, hi) = match s.lhs.sel {
+                None => {
+                    return Err(self.err(
+                        format!("2D array '{}' requires row index on lhs", name),
+                        s.lhs.span,
+                    ));
+                }
+                Some(LvalueSel::One(BitSel::Range { .. })) => {
+                    return Err(self.err(
+                        format!("cannot slice outer dimension of 2D array '{}'", name),
+                        s.lhs.span,
+                    ));
+                }
+                Some(LvalueSel::One(BitSel::Index(row))) => (row, bit_lo, bit_hi),
+                Some(LvalueSel::Two { row, col }) => match col {
+                    BitSel::Index(b) => (row, b, b),
+                    BitSel::Range { hi, lo } => (row, lo.min(hi), lo.max(hi)),
+                },
+            };
+            let lhs_width = hi - lo + 1;
+            if !rhs_ty.flex && rhs_ty.width > lhs_width {
+                return Err(self.err(
+                    format!(
+                        "width mismatch: lhs is {} bits, rhs is {} bits",
+                        lhs_width, rhs_ty.width
+                    ),
+                    s.span,
+                ));
+            }
+            for b in lo..=hi {
+                if self.signals_2d.contains_key(&(name.clone(), row, b)) {
+                    return Err(self.err(
+                        format!(
+                            "duplicate assignment to intermediate signal '{}'",
+                            bit_label_2d(name, row, b)
+                        ),
+                        s.lhs.span,
+                    ));
+                }
+            }
+            let bits = self.eval(&s.rhs, lhs_width)?;
+            for (b, bit) in (lo..=hi).zip(bits) {
+                self.signals_2d.insert((name.clone(), row, b), bit);
+                self.record_net_alias(bit_label_2d(name, row, b), bit);
+            }
+            return Ok(());
+        }
+
         let is_intermediate = self.intermediates.contains(name);
 
         let bit_sel = match s.lhs.sel {
             None => None,
             Some(LvalueSel::One(sel)) => Some(sel),
             Some(LvalueSel::Two { .. }) => {
-                return Err(self.err("2D array assignment not yet implemented", s.lhs.span));
+                return Err(self.err(
+                    format!(
+                        "signal '{}' is not a 2D array; cannot use 2D indexing",
+                        name
+                    ),
+                    s.lhs.span,
+                ));
             }
         };
 
         // (internal name, display label) of every bit driven, LSB first.
-        let targets: Vec<(String, String)> = match (target_w, bit_sel) {
-            (Width::Bit, None) => vec![(name.clone(), name.clone())],
-            (Width::Bit, Some(_)) => {
+        let targets: Vec<(String, String)> = match (target_shape, bit_sel) {
+            (SignalShape::Bit, None) => vec![(name.clone(), name.clone())],
+            (SignalShape::Bit, Some(_)) => {
                 return Err(self.err(
                     format!(
                         "signal '{}' is single-bit; cannot use bit index on lhs",
@@ -564,7 +971,7 @@ impl Elaborator {
                     s.lhs.span,
                 ))
             }
-            (Width::Vector { .. }, sel) => {
+            (SignalShape::Vector { .. }, sel) => {
                 let (lo, hi) = self
                     .resolve_sel(name, sel, s.lhs.span)?
                     .expect("vector signal resolves to a range");
@@ -572,6 +979,7 @@ impl Elaborator {
                     .map(|i| (bit_key(name, i), bit_label(name, i)))
                     .collect()
             }
+            (SignalShape::Array2D { .. }, _) => unreachable!("handled above"),
         };
 
         let lhs_width = targets.len() as u32;
@@ -631,9 +1039,10 @@ pub fn elaborate(
 ) -> Result<ElabResult, OptCellsError> {
     let mut el = Elaborator {
         aig: Aig::new(),
-        decl_widths: HashMap::new(),
+        decl_shapes: HashMap::new(),
         inputs: HashSet::new(),
         signals: HashMap::new(),
+        signals_2d: HashMap::new(),
         intermediates: HashSet::new(),
         assigned_outputs: HashSet::new(),
         display: HashMap::new(),
@@ -849,5 +1258,204 @@ mod tests {
     fn concat_allows_comparison_and_logical_not() {
         let r = elab("input cnt[3:0], a; output y[2:0]; y = {cnt == 0, !a, cnt < 10};");
         assert_eq!(r.aig.outputs().len(), 3);
+    }
+
+    #[test]
+    fn array2d_slice_and_whole_row_assignment_preserves_carry() {
+        let r = elab(
+            "input a[3:0], b[3:0], c[3:0], d[3:0]; output y, z;
+             arr[0][4:0] = a + b;
+             arr[1] = c + d;
+             y = arr[0][4];
+             z = arr[1][4];",
+        );
+        assert_eq!(r.aig.outputs().len(), 2);
+        assert_ne!(r.aig.outputs()[0].1, r.aig.const0());
+        assert_ne!(r.aig.outputs()[1].1, r.aig.const0());
+    }
+
+    #[test]
+    fn array2d_whole_row_before_2d_def_works() {
+        // Prescan classifies arr as 2D regardless of statement order.
+        let r = elab(
+            "input a[3:0], b[3:0]; output y[3:0];
+             arr[0] = a;
+             arr[1][3:0] = b;
+             y = arr[0] ^ arr[1];",
+        );
+        assert_eq!(r.aig.outputs().len(), 4);
+    }
+
+    #[test]
+    fn array2d_all_static_and_dynamic_read_forms() {
+        let r = elab(
+            "input a[3:0], b[3:0], r_idx, c_idx[1:0];
+             output o_row[3:0], o_drow[3:0], o_bit, o_slice[1:0], o_drow_bit, o_drow_slice[1:0], o_srow_dbit, o_dd;
+             arr[0][3:0] = a;
+             arr[1][1:0] = b[1:0];
+             arr[1][3:2] = b[3:2];
+             o_row = arr[0];
+             o_drow = arr[r_idx];
+             o_bit = arr[1][2];
+             o_slice = arr[0][2:1];
+             o_drow_bit = arr[r_idx][3];
+             o_drow_slice = arr[r_idx][2:1];
+             o_srow_dbit = arr[1][c_idx];
+             o_dd = arr[r_idx][c_idx];",
+        );
+        assert_eq!(r.aig.outputs().len(), 4 + 4 + 1 + 2 + 1 + 2 + 1 + 1);
+    }
+
+    #[test]
+    fn array2d_nonzero_lower_bounds_and_single_bit_elements() {
+        let r = elab(
+            "input a[1:0], b[1:0], sel[1:0]; output y[1:0];
+             arr[1][3:2] = a;
+             arr[2][3:2] = b;
+             y = arr[sel];",
+        );
+        assert_eq!(r.aig.outputs().len(), 2);
+
+        let r2 = elab(
+            "input a, b, sel; output y, z;
+             m[0][0] = a;
+             m[1][0] = b;
+             y = m[sel];
+             z = m[1][0];",
+        );
+        assert_eq!(r2.aig.outputs().len(), 2);
+    }
+
+    #[test]
+    fn array2d_strict_width_checks() {
+        // Single-bracket-only undeclared signal stays 1D bit vector and rejects wider RHS!
+        assert!(elab_err("input a[3:0]; output y; t[0] = a; y = t[0];").contains("width mismatch"));
+        // 2D element slice rejects wider RHS
+        assert!(
+            elab_err("input a[3:0]; output y; arr[0][1:0] = a; y = arr[0][0];")
+                .contains("width mismatch")
+        );
+        // 2D whole-row assignment rejects RHS wider than unified bit width
+        assert!(elab_err(
+            "input a[2:0], b[3:0]; output y;
+             arr[0][2:0] = a;
+             arr[1] = b;
+             y = arr[0][0];"
+        )
+        .contains("width mismatch"));
+        // 2D whole-row read width is checked in comparison and output assignment
+        assert!(
+            elab_err("input a[3:0]; output y; arr[0][3:0] = a; y = (arr[0] == 3'b010);")
+                .contains("width mismatch")
+        );
+        assert!(elab_err(
+            "input a[3:0], sel; output y[2:0];
+             arr[0][3:0] = a; arr[1][3:0] = ~a;
+             y = arr[sel];"
+        )
+        .contains("width mismatch"));
+    }
+
+    #[test]
+    fn array2d_duplicate_unassigned_oob_and_invalid_shape_errors() {
+        // Duplicate bit / overlapping slice / whole-row + bit mix
+        assert!(
+            elab_err("input a, b; output y; arr[0][0] = a; arr[0][0] = b; y = arr[0][0];")
+                .contains("duplicate assignment")
+        );
+        assert!(elab_err(
+            "input a[2:0], b[1:0]; output y;
+             arr[0][2:0] = a; arr[0][3:2] = b; y = arr[0][0];"
+        )
+        .contains("duplicate assignment"));
+        assert!(elab_err(
+            "input a[1:0], b; output y;
+             arr[0][1:0] = a; arr[0] = a; y = arr[0][0];"
+        )
+        .contains("duplicate assignment"));
+        assert!(elab_err(
+            "input a[1:0], b; output y;
+             arr[1][1:0] = a; arr[0] = a; arr[0][1] = b; y = arr[0][0];"
+        )
+        .contains("duplicate assignment"));
+
+        // Partial row: reading assigned slice is OK, reading unassigned bit/row errors
+        let ok = elab(
+            "input a[3:0], b[1:0], sel; output y[1:0];
+             arr[0][3:0] = a;
+             arr[1][1:0] = b;
+             y = arr[sel][1:0];",
+        );
+        assert_eq!(ok.aig.outputs().len(), 2);
+
+        assert!(elab_err(
+            "input a[3:0], b[1:0]; output y[3:0];
+             arr[0][3:0] = a; arr[1][1:0] = b; y = arr[1];"
+        )
+        .contains("used before assignment"));
+        assert!(elab_err(
+            "input a[3:0], b[3:0], sel; output y[3:0];
+             arr[0][3:0] = a; arr[2][3:0] = b; y = arr[sel];"
+        )
+        .contains("used before assignment"));
+        assert!(elab_err(
+            "input a[3:0], b[3:0]; output y[3:0];
+             arr[0][3:0] = a; arr[2][3:0] = b; y = arr[1];"
+        )
+        .contains("used before assignment"));
+
+        // Out of range row or bit
+        assert!(
+            elab_err("input a[1:0]; output y; arr[0][1:0] = a; y = arr[1][0];")
+                .contains("out of range")
+        );
+        assert!(
+            elab_err("input a[1:0]; output y; arr[0][1:0] = a; y = arr[0][2];")
+                .contains("out of range")
+        );
+        assert!(
+            elab_err("input a[1:0]; output y[1:0]; arr[0][1:0] = a; y = arr[0][2:1];")
+                .contains("out of range")
+        );
+
+        // Bare 2D ref / outer slice / bare 2D lhs / outer slice lhs
+        assert!(
+            elab_err("input a[1:0]; output y[1:0]; arr[0][1:0] = a; y = arr;")
+                .contains("requires an index")
+        );
+        assert!(
+            elab_err("input a[1:0]; output y[1:0]; arr[0][1:0] = a; y = arr[0:0];")
+                .contains("outer dimension")
+        );
+        assert!(
+            elab_err("input a[1:0]; output y; arr[0][1:0] = a; arr = a; y = arr[0][0];")
+                .contains("requires row index")
+        );
+        assert!(
+            elab_err("input a[1:0]; output y; arr[0][1:0] = a; arr[0:0] = a; y = arr[0][0];")
+                .contains("outer dimension")
+        );
+
+        // 2D indexing on non-2D signals (input, output, 1D intermediate)
+        assert!(elab_err("input a[3:0]; output y; y = a[0][1];").contains("not a 2D array"));
+        assert!(elab_err("input a; output y[3:0]; y[0][0] = a;").contains("not a 2D array"));
+        assert!(elab_err("input a[3:0]; output y; a[0][0] = 1'b0; y = 0;")
+            .contains("cannot assign to input"));
+        assert!(
+            elab_err("input a[1:0]; output y; t[1:0] = a; y = t[0][0];").contains("not a 2D array")
+        );
+    }
+
+    #[test]
+    fn eco_array2d_records_per_bit_aliases() {
+        let r = elab(
+            "input a, b, c, d; output y;
+             eco_mat[0][0] = a & b;
+             eco_mat[0][1] = c | d;
+             y = eco_mat[0][0] ^ eco_mat[0][1];",
+        );
+        let mut labels: Vec<&str> = r.net_aliases.values().map(|s| s.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["eco_mat[0][0]", "eco_mat[0][1]"]);
     }
 }
