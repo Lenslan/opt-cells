@@ -51,7 +51,7 @@ pub enum LvalueSel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lvalue {
     pub name: String,
-    /// `None` = whole signal, `One` = 1D bit/slice, `Two` = 2D row + column bit/slice.
+    /// `None` = whole signal, `One` = 1D bit/slice or 2D row, `Two` = 2D element bit/slice.
     pub sel: Option<LvalueSel>,
     pub span: Span,
 }

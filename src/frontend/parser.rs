@@ -154,6 +154,7 @@ pub fn expr_parser<'src>(
             Range(u32, u32),
             Expr(Expr),
         }
+        // Intentionally omit trailing `.padded()` so diagnostic spans end tightly on `]`.
         let close_bracket = text::whitespace().ignore_then(just(']'));
         let range_sel = raw_uint
             .then_ignore(just(':').padded())
@@ -299,7 +300,11 @@ pub fn expr_parser<'src>(
                 }
             });
 
-        let primary = choice((parens, braces, number_lit, signal_ref)).padded();
+        // Box `primary` to prevent exponential combinator type growth across precedence levels
+        // (which otherwise overflows MSVC PDB symbol length limits during linking).
+        let primary = choice((parens, braces, number_lit, signal_ref))
+            .padded()
+            .boxed();
 
         // unary: ! (logical) or ~ (bitwise)  (right-associative via recursive)
         let unary = recursive(|unary| {
@@ -378,7 +383,8 @@ pub fn expr_parser<'src>(
                         }
                     }
                 }
-            });
+            })
+            .boxed();
 
         // and_expr: eq_expr ("&" eq_expr)*  (left-associative)
         let and_expr = eq_expr.clone().foldl_with(
@@ -495,6 +501,7 @@ pub fn stmt_parser<'src>(
     let uint = uint_parser().padded();
 
     // target: name, name[i], name[hi:lo], name[row][i], or name[row][hi:lo]
+    // Intentionally omit trailing `.padded()` on `]` so diagnostic spans end tightly on `]`.
     let sel = uint
         .then(just(':').padded().ignore_then(uint).or_not())
         .delimited_by(just('[').padded(), just(']'))
@@ -928,20 +935,40 @@ mod tests {
         match parse("arr[r][2]") {
             Expr::Index2D {
                 name,
-                row: ArrayIndex::Dynamic(_),
+                row: ArrayIndex::Dynamic(row_expr),
                 col: ColSel::Bit(2),
                 ..
-            } => assert_eq!(name, "arr"),
+            } => {
+                assert_eq!(name, "arr");
+                assert!(matches!(
+                    *row_expr,
+                    Expr::Ref {
+                        ref name,
+                        sel: None,
+                        ..
+                    } if name == "r"
+                ));
+            }
             other => panic!("unexpected {other:?}"),
         }
 
         match parse("arr[r][3:1]") {
             Expr::Index2D {
                 name,
-                row: ArrayIndex::Dynamic(_),
+                row: ArrayIndex::Dynamic(row_expr),
                 col: ColSel::Range { hi: 3, lo: 1 },
                 ..
-            } => assert_eq!(name, "arr"),
+            } => {
+                assert_eq!(name, "arr");
+                assert!(matches!(
+                    *row_expr,
+                    Expr::Ref {
+                        ref name,
+                        sel: None,
+                        ..
+                    } if name == "r"
+                ));
+            }
             other => panic!("unexpected {other:?}"),
         }
 
@@ -949,19 +976,40 @@ mod tests {
             Expr::Index2D {
                 name,
                 row: ArrayIndex::Static(0),
-                col: ColSel::Dynamic(_),
+                col: ColSel::Dynamic(col_expr),
                 ..
-            } => assert_eq!(name, "arr"),
+            } => {
+                assert_eq!(name, "arr");
+                assert_eq!(bin(&col_expr).0, BinOp::Add);
+            }
             other => panic!("unexpected {other:?}"),
         }
 
         match parse("arr[r][c]") {
             Expr::Index2D {
                 name,
-                row: ArrayIndex::Dynamic(_),
-                col: ColSel::Dynamic(_),
+                row: ArrayIndex::Dynamic(row_expr),
+                col: ColSel::Dynamic(col_expr),
                 ..
-            } => assert_eq!(name, "arr"),
+            } => {
+                assert_eq!(name, "arr");
+                assert!(matches!(
+                    *row_expr,
+                    Expr::Ref {
+                        ref name,
+                        sel: None,
+                        ..
+                    } if name == "r"
+                ));
+                assert!(matches!(
+                    *col_expr,
+                    Expr::Ref {
+                        ref name,
+                        sel: None,
+                        ..
+                    } if name == "c"
+                ));
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -984,6 +1032,86 @@ mod tests {
             assert_eq!(&src2[span.as_range()], "arr[1:0][2]");
         } else {
             panic!("expected ParseDsl, got {err:?}");
+        }
+
+        let src3 = "input a; output y; y = arr[1:0][2] ;";
+        let err = parse_program(src3, "bad2d.dsl").unwrap_err();
+        assert!(format!("{err}").contains("outer dimension"), "{err}");
+        if let crate::error::OptCellsError::ParseDsl { span, .. } = &err {
+            assert_eq!(&src3[span.as_range()], "arr[1:0][2]");
+        } else {
+            panic!("expected ParseDsl, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn spaced_2d_selectors_parse_on_lhs_and_rhs() {
+        let p = parse_full("input a; output y; arr[ 0 ] [ 1 ] = a; y = arr[ 0 ] [ 1 ];");
+        assert_eq!(
+            p.stmts[0].lhs.sel,
+            Some(LvalueSel::Two {
+                row: 0,
+                col: BitSel::Index(1),
+            })
+        );
+        assert!(matches!(
+            p.stmts[1].rhs,
+            Expr::Index2D {
+                ref name,
+                row: ArrayIndex::Static(0),
+                col: ColSel::Bit(1),
+                ..
+            } if name == "arr"
+        ));
+    }
+
+    #[test]
+    fn three_dimensional_indexing_is_rejected_on_lhs_and_rhs() {
+        for src in [
+            "input a; output y; arr[0][1][2] = a; y = 0;",
+            "input a; output y; y = arr[0][1][2];",
+        ] {
+            let err =
+                parse_program(src, "bad3d.dsl").expect_err(&format!("{src} should fail to parse"));
+            assert!(
+                matches!(err, crate::error::OptCellsError::ParseDsl { .. }),
+                "{src}: expected ParseDsl, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_overflow_in_2d_selectors_returns_parse_error() {
+        for (src, expected_substr) in [
+            (
+                "input a; output y; arr[99999999999][0] = a; y = 0;",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a; output y; arr[0][99999999999:0] = a; y = 0;",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a; output y; y = arr[99999999999][0];",
+                "unsized integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a; output y; y = arr[0][99999999999:0];",
+                "integer literal does not fit in 32 bits",
+            ),
+        ] {
+            let err = parse_program(src, "overflow2d.dsl")
+                .expect_err(&format!("{src} should fail to parse"));
+            match err {
+                crate::error::OptCellsError::ParseDsl { message, span, .. } => {
+                    assert!(
+                        message.contains(expected_substr),
+                        "{src}: expected '{expected_substr}' in '{message}'"
+                    );
+                    assert!(span.end > span.start, "{src}: empty span {span:?}");
+                }
+                other => panic!("{src}: expected ParseDsl, got {other:?}"),
+            }
         }
     }
 

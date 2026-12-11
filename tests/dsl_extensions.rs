@@ -1,5 +1,5 @@
 //! End-to-end tests for DSL comments, multi-bit intermediate variables,
-//! and bit concatenation / replication.
+//! bit concatenation / replication, 2D intermediate arrays, and literal validation.
 //!
 //! Every positive functional case checks both the elaborated AIG and the mapped
 //! netlist exhaustively against an integer reference model.
@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::process::Command;
 
 use common::tcl_commands;
 use opt_cells::frontend::elaborate::elaborate;
@@ -14,6 +15,7 @@ use opt_cells::frontend::library::load_library;
 use opt_cells::frontend::parser::parse_program;
 use opt_cells::mapper::map_aig;
 use opt_cells::{run_pipeline_detailed, RunInputs};
+use tempfile::tempdir;
 
 type Port = (&'static str, u32);
 
@@ -196,4 +198,167 @@ y = eco_mid[0] | eco_mid[1];
     );
     assert!(out.tcl.contains("eco_p2_mid[0]"), "{}", out.tcl);
     assert!(out.tcl.contains("eco_p2_mid[1]"), "{}", out.tcl);
+}
+
+#[test]
+fn array2d_lut_dynamic_row_and_bit_selection() {
+    let src = "\
+input a[2:0], b[2:0], r_sel[1:0], c_sel[1:0];
+output row_out[3:0], bit_out, dyn_slice[1:0];
+mat[0][3:0] = a + b;
+mat[1] = {1'b0, a ^ b};
+mat[2][1:0] = a[1:0] & b[1:0];
+mat[2][3:2] = a[2:1] | b[2:1];
+row_out = mat[r_sel];
+bit_out = mat[r_sel][c_sel];
+dyn_slice = mat[r_sel][2:1];
+";
+    check(
+        src,
+        &[("a", 3), ("b", 3), ("r_sel", 2), ("c_sel", 2)],
+        &[("row_out", 4), ("bit_out", 0), ("dyn_slice", 2)],
+        |v| {
+            let (a, b, r_sel, c_sel) = (v[0], v[1], v[2], v[3]);
+            let row0 = (a + b) & 0xF;
+            let row1 = (a ^ b) & 0x7;
+            let row2 = ((((a >> 1) | (b >> 1)) & 0b11) << 2) | ((a & b) & 0b11);
+            let row = match r_sel {
+                0 => row0,
+                1 => row1,
+                2 => row2,
+                _ => 0,
+            };
+            let bit = (row >> c_sel) & 1;
+            let slice = (row >> 1) & 0b11;
+            vec![row, bit, slice]
+        },
+    );
+}
+
+#[test]
+fn array2d_nonzero_bounds_and_static_dynamic_mix() {
+    let src = "\
+input x[1:0], y[1:0], r_idx[1:0], b_idx[1:0];
+output s_bit, d_row[1:0], s_row_dbit;
+tbl[1][3:2] = x;
+tbl[2][3:2] = y;
+s_bit = tbl[1][2] ^ tbl[2][3];
+d_row = tbl[r_idx];
+s_row_dbit = tbl[2][b_idx];
+";
+    check(
+        src,
+        &[("x", 2), ("y", 2), ("r_idx", 2), ("b_idx", 2)],
+        &[("s_bit", 0), ("d_row", 2), ("s_row_dbit", 0)],
+        |v| {
+            let (x, y, r_idx, b_idx) = (v[0], v[1], v[2], v[3]);
+            let s_bit = (x & 1) ^ ((y >> 1) & 1);
+            let d_row = match r_idx {
+                1 => x,
+                2 => y,
+                _ => 0,
+            };
+            let s_row_dbit = match b_idx {
+                2 => y & 1,
+                3 => (y >> 1) & 1,
+                _ => 0,
+            };
+            vec![s_bit, d_row, s_row_dbit]
+        },
+    );
+}
+
+#[test]
+fn array2d_large_offset_dynamic_index_equivalence() {
+    let src = "\
+input a[1:0], b[1:0], off[1:0];
+output y[1:0];
+hi[100][1:0] = a;
+hi[101][1:0] = b;
+y = hi[off + 99];
+";
+    check(src, &[("a", 2), ("b", 2), ("off", 2)], &[("y", 2)], |v| {
+        let (a, b, off) = (v[0], v[1], v[2]);
+        let y = match off {
+            1 => a,
+            2 => b,
+            _ => 0,
+        };
+        vec![y]
+    });
+}
+
+#[test]
+fn eco_array2d_respects_custom_prefix_in_tcl() {
+    let src = "\
+input a, b, c, d;
+output y;
+eco_grid[0][0] = a & b;
+eco_grid[0][1] = c & d;
+y = eco_grid[0][0] | eco_grid[0][1];
+";
+    let out = run_pipeline_detailed(RunInputs {
+        input_path: "eco_grid.dsl".into(),
+        input_text: src.into(),
+        library_path: "tests/fixtures/libs/basic.toml".into(),
+        prefix: Some("p3".into()),
+    })
+    .unwrap();
+
+    let cmds = tcl_commands(&out.report);
+    assert!(
+        cmds.contains(&vec!["create_net", "eco_p3_grid[0][0]"]),
+        "{}",
+        out.tcl
+    );
+    assert!(
+        cmds.contains(&vec!["create_net", "eco_p3_grid[0][1]"]),
+        "{}",
+        out.tcl
+    );
+    assert!(out.tcl.contains("eco_p3_grid[0][0]"), "{}", out.tcl);
+    assert!(out.tcl.contains("eco_p3_grid[0][1]"), "{}", out.tcl);
+}
+
+#[test]
+fn cli_reports_invalid_number_literal_cleanly_without_crashing() {
+    let dir = tempdir().unwrap();
+    for (idx, (lit, expected_substr)) in [
+        ("4'b15", "invalid binary digit '5'"),
+        ("4'd16", "does not fit in 4 bits"),
+        ("4'o7", "unsupported radix 'o'"),
+        ("0x10", "invalid number literal '0x10'"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dsl_path = dir.path().join(format!("bad_lit_{idx}.dsl"));
+        std::fs::write(&dsl_path, format!("input a;\noutput y;\ny = {lit};\n")).unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_opt-cells"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                dsl_path.to_str().unwrap(),
+                "-l",
+                "tests/fixtures/libs/basic.toml",
+            ])
+            .output()
+            .expect("run opt-cells");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{lit}: expected exit code 1, got {:?}\nstderr:\n{stderr}",
+            out.status.code()
+        );
+        assert!(
+            stderr.contains(expected_substr),
+            "{lit}: expected '{expected_substr}' in stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "{lit}: unexpected panic in stderr:\n{stderr}"
+        );
+    }
 }
