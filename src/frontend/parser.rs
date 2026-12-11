@@ -84,55 +84,51 @@ fn parse_vec_lit<'src>(
 pub fn expr_parser<'src>(
 ) -> impl Parser<'src, &'src str, Expr, extra::Err<Rich<'src, char>>> + Clone {
     recursive(|expr| {
-        // unsigned integer (decimal)
-        let uint = uint_parser();
+        let raw_uint = text::int(10).map_with(|s: &str, e| (s, e.span()));
 
         // numeric literal: either sized vector literal `<width>'<radix><digits>`
         // or unsized decimal integer (rejecting trailing identifier chars like `0x10`, `123abc`)
-        #[derive(Clone)]
-        enum NumSuffix {
-            Sized(String),
-            InvalidTrailing(char, String),
+        enum NumSuffix<'a> {
+            Sized(&'a str),
+            InvalidTrailing(&'a str),
             None,
         }
-        let number_lit = text::int(10)
-            .then(choice((
-                just('\'')
-                    .ignore_then(
-                        any()
-                            .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_')
-                            .repeated()
-                            .collect::<String>(),
-                    )
-                    .map(NumSuffix::Sized),
-                any()
-                    .filter(|c: &char| c.is_ascii_alphabetic() || *c == '_')
-                    .then(
-                        any()
-                            .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_')
-                            .repeated()
-                            .collect::<String>(),
-                    )
-                    .map(|(first, rest)| NumSuffix::InvalidTrailing(first, rest)),
-                empty().to(NumSuffix::None),
-            )))
-            .validate(|(s, suffix): (&str, NumSuffix), e, emitter| {
+        let num_suffix =
+            custom::<_, &'src str, _, extra::Err<Rich<'src, char>>>(|inp| match inp.peek() {
+                Some('\'') => {
+                    inp.next();
+                    let start = inp.cursor();
+                    while matches!(inp.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                        inp.next();
+                    }
+                    Ok(NumSuffix::Sized(inp.slice_since(&start..)))
+                }
+                Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                    let start = inp.cursor();
+                    inp.next();
+                    while matches!(inp.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                        inp.next();
+                    }
+                    Ok(NumSuffix::InvalidTrailing(inp.slice_since(&start..)))
+                }
+                _ => Ok(NumSuffix::None),
+            });
+        let number_lit = text::int(10).then(num_suffix).validate(
+            |(s, suffix): (&str, NumSuffix<'_>), e, emitter| {
                 let span = e.span();
                 let res = match suffix {
-                    NumSuffix::Sized(body) => parse_vec_lit(s, &body, span),
-                    NumSuffix::InvalidTrailing(first, rest) => Err(Rich::custom(
+                    NumSuffix::Sized(body) => parse_vec_lit(s, body, span),
+                    NumSuffix::InvalidTrailing(rest) => Err(Rich::custom(
                         span,
-                        format!("invalid number literal '{s}{first}{rest}'"),
+                        format!("invalid number literal '{s}{rest}'"),
                     )),
                     NumSuffix::None => s
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|v| *v <= u32::MAX as u64)
+                        .parse::<u32>()
                         .map(|v| Expr::Lit {
-                            value: BitLiteral::Unsized(v),
+                            value: BitLiteral::Unsized(u64::from(v)),
                             span: to_span(span),
                         })
-                        .ok_or_else(|| {
+                        .map_err(|_| {
                             Rich::custom(
                                 span,
                                 "unsized integer literal does not fit in 32 bits; use a sized literal",
@@ -149,18 +145,41 @@ pub fn expr_parser<'src>(
                         }
                     }
                 }
-            });
+            },
+        );
 
         // select: [hi:lo] with integer bounds, or [expr]
         enum Sel {
             Range(u32, u32),
             Expr(Expr),
         }
-        let range_sel = uint
+        let range_sel = raw_uint
             .then_ignore(just(':').padded())
-            .then(uint)
+            .then(raw_uint)
             .delimited_by(just('[').padded(), just(']').padded())
-            .map(|(hi, lo)| Sel::Range(hi, lo));
+            .validate(|((hi_s, hi_span), (lo_s, lo_span)), _e, emitter| {
+                let hi = match hi_s.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        emitter.emit(Rich::custom(
+                            hi_span,
+                            "integer literal does not fit in 32 bits",
+                        ));
+                        0
+                    }
+                };
+                let lo = match lo_s.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        emitter.emit(Rich::custom(
+                            lo_span,
+                            "integer literal does not fit in 32 bits",
+                        ));
+                        0
+                    }
+                };
+                Sel::Range(hi, lo)
+            });
         let expr_sel = expr
             .clone()
             .delimited_by(just('[').padded(), just(']').padded())
@@ -198,34 +217,40 @@ pub fn expr_parser<'src>(
             Repeat(u32, Vec<Expr>),
             Concat(Vec<Expr>),
         }
-        let repeat_count = text::int(10).try_map(|s: &str, span| {
-            s.parse::<u32>()
-                .map_err(|_| Rich::custom(span, "replication count does not fit in 32 bits"))
-        });
         let concat_items = expr
             .clone()
             .separated_by(just(',').padded())
             .at_least(1)
             .collect::<Vec<_>>();
-        let braces = choice((
-            repeat_count
-                .padded()
-                .then(
-                    concat_items
-                        .clone()
-                        .delimited_by(just('{').padded(), just('}').padded()),
-                )
-                .map(|(count, items)| BraceBody::Repeat(count, items)),
-            concat_items.map(BraceBody::Concat),
-        ))
-        .delimited_by(just('{').padded(), just('}').padded())
-        .map_with(|body, e| {
-            let span = to_span(e.span());
-            match body {
-                BraceBody::Repeat(count, items) => Expr::Repeat { count, items, span },
-                BraceBody::Concat(items) => Expr::Concat { items, span },
-            }
-        });
+        let repeat_body = raw_uint
+            .padded()
+            .then(
+                concat_items
+                    .clone()
+                    .delimited_by(just('{').padded(), just('}').padded()),
+            )
+            .validate(|((count_s, count_span), items), _e, emitter| {
+                let count = match count_s.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        emitter.emit(Rich::custom(
+                            count_span,
+                            "replication count does not fit in 32 bits",
+                        ));
+                        0
+                    }
+                };
+                BraceBody::Repeat(count, items)
+            });
+        let braces = choice((repeat_body, concat_items.map(BraceBody::Concat)))
+            .delimited_by(just('{').padded(), just('}').padded())
+            .map_with(|body, e| {
+                let span = to_span(e.span());
+                match body {
+                    BraceBody::Repeat(count, items) => Expr::Repeat { count, items, span },
+                    BraceBody::Concat(items) => Expr::Concat { items, span },
+                }
+            });
 
         let primary = choice((parens, braces, number_lit, signal_ref)).padded();
 
@@ -1022,6 +1047,15 @@ y = a/*split*/&/*split*/b;
             ("0x10", "invalid number literal '0x10'"),
             ("123abc", "invalid number literal '123abc'"),
             ("{4'b15, a}", "invalid binary digit '5'"),
+            ("a[4'b15]", "invalid binary digit '5'"),
+            (
+                "4294967296",
+                "unsized integer literal does not fit in 32 bits",
+            ),
+            (
+                "{99999999999, a}",
+                "unsized integer literal does not fit in 32 bits",
+            ),
         ] {
             let src = format!("input a; output y; y = {expr_src};");
             let err = parse_program(&src, "bad_lit.dsl")
@@ -1041,18 +1075,67 @@ y = a/*split*/&/*split*/b;
 
     #[test]
     fn integer_overflow_in_decl_stmt_and_index_returns_parse_error() {
-        for src in [
-            "input a[99999999999:0]; output y; y = 0;",
-            "input a[3:0]; output y[3:0]; y[99999999999] = a[0];",
-            "input a[3:0]; output y; y = a[99999999999];",
-            "input a[3:0]; output y; y = a[3:99999999999];",
+        for (src, expected_substr) in [
+            (
+                "input a[99999999999:0]; output y; y = 0;",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a[3:0]; output y[3:0]; y[99999999999] = a[0];",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a[3:0]; output y; y = a[99999999999];",
+                "unsized integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a[3:0]; output y; y = a[99999999999:0];",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a[3:0]; output y; y = a[3:99999999999];",
+                "integer literal does not fit in 32 bits",
+            ),
+            (
+                "input a; output y; y = {99999999999{a}};",
+                "replication count does not fit in 32 bits",
+            ),
         ] {
             let err = parse_program(src, "overflow.dsl")
                 .expect_err(&format!("{src} should fail to parse"));
-            assert!(
-                matches!(err, crate::error::OptCellsError::ParseDsl { .. }),
-                "{src}: expected ParseDsl, got {err:?}"
-            );
+            match err {
+                crate::error::OptCellsError::ParseDsl { message, span, .. } => {
+                    assert!(
+                        message.contains(expected_substr),
+                        "{src}: expected '{expected_substr}' in '{message}'"
+                    );
+                    assert!(span.end > span.start, "{src}: empty span {span:?}");
+                }
+                other => panic!("{src}: expected ParseDsl, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_error_after_number_literal_reports_actual_token_not_eof() {
+        for expr_src in ["(1", "(4'b0101"] {
+            let src = format!("input a; output y; y = {expr_src};");
+            let err = parse_program(&src, "syntax.dsl")
+                .expect_err(&format!("{expr_src} should fail to parse"));
+            match err {
+                crate::error::OptCellsError::ParseDsl { message, span, .. } => {
+                    assert!(
+                        message.contains("';'"),
+                        "{expr_src}: expected ';' in '{message}'"
+                    );
+                    assert!(
+                        !message.contains("end of input"),
+                        "{expr_src}: unexpected 'end of input' in '{message}'"
+                    );
+                    assert!(span.end > span.start, "{expr_src}: empty span {span:?}");
+                }
+                other => panic!("{expr_src}: expected ParseDsl, got {other:?}"),
+            }
         }
     }
 }
