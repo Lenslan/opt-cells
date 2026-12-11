@@ -42,12 +42,31 @@ pub struct Stmt {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LvalueSel {
+    One(BitSel),
+    Two { row: u32, col: BitSel },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lvalue {
     pub name: String,
-    /// `None` = whole signal, `Index` = one bit, `Range` = slice.
-    pub sel: Option<BitSel>,
+    /// `None` = whole signal, `One` = 1D bit/slice, `Two` = 2D row + column bit/slice.
+    pub sel: Option<LvalueSel>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayIndex {
+    Static(u32),
+    Dynamic(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColSel {
+    Bit(u32),
+    Range { hi: u32, lo: u32 },
+    Dynamic(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +84,13 @@ pub enum Expr {
     DynIndex {
         name: String,
         index: Box<Expr>,
+        span: Span,
+    },
+    /// `name[row][col]` for 2D intermediate arrays.
+    Index2D {
+        name: String,
+        row: ArrayIndex,
+        col: ColSel,
         span: Span,
     },
     /// Logical negation `!x`: 1 bit, true iff `x` is zero.
@@ -162,6 +188,7 @@ impl Expr {
             Expr::Lit { span, .. }
             | Expr::Ref { span, .. }
             | Expr::DynIndex { span, .. }
+            | Expr::Index2D { span, .. }
             | Expr::Not { span, .. }
             | Expr::BitNot { span, .. }
             | Expr::Binary { span, .. }

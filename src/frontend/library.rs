@@ -145,7 +145,7 @@ fn eval_expr_to_aig<'a>(
             value: BitLiteral::Vector { .. },
             ..
         } => Err("vector literal not allowed in cell function".into()),
-        DynIndex { name, .. } => Err(format!(
+        DynIndex { name, .. } | Index2D { name, .. } => Err(format!(
             "bit-select not allowed in cell function on '{}'",
             name
         )),
@@ -358,6 +358,23 @@ function = "a & 4'b15"
         let err = load_library(f.path().to_str().unwrap()).unwrap_err();
         assert!(
             format!("{}", err).contains("invalid binary digit '5'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_2d_index_in_cell_function() {
+        let toml = r#"
+[[cell]]
+name = "X"
+inputs = ["a"]
+output = "y"
+function = "a[0][1]"
+"#;
+        let f = write_tmp(toml);
+        let err = load_library(f.path().to_str().unwrap()).unwrap_err();
+        assert!(
+            format!("{}", err).contains("bit-select not allowed"),
             "{err}"
         );
     }

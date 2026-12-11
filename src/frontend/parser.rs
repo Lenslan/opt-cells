@@ -149,14 +149,16 @@ pub fn expr_parser<'src>(
         );
 
         // select: [hi:lo] with integer bounds, or [expr]
+        #[derive(Clone)]
         enum Sel {
             Range(u32, u32),
             Expr(Expr),
         }
+        let close_bracket = text::whitespace().ignore_then(just(']'));
         let range_sel = raw_uint
             .then_ignore(just(':').padded())
             .then(raw_uint)
-            .delimited_by(just('[').padded(), just(']').padded())
+            .delimited_by(just('[').padded(), close_bracket)
             .validate(|((hi_s, hi_span), (lo_s, lo_span)), _e, emitter| {
                 let hi = match hi_s.parse::<u32>() {
                     Ok(v) => v,
@@ -182,32 +184,77 @@ pub fn expr_parser<'src>(
             });
         let expr_sel = expr
             .clone()
-            .delimited_by(just('[').padded(), just(']').padded())
+            .delimited_by(just('[').padded(), close_bracket)
             .map(Sel::Expr);
 
-        // identifier reference; a plain integer index stays a static bit select
+        let sel = choice((range_sel, expr_sel));
+
+        // identifier reference with 0, 1, or 2 selectors; plain integer indices stay static
         let signal_ref = text::ident()
-            .then(choice((range_sel, expr_sel)).or_not())
-            .map_with(|(name, sel): (&str, Option<Sel>), e| {
-                let name = name.to_string();
-                let span = to_span(e.span());
-                let sel = match sel {
-                    None => None,
-                    Some(Sel::Range(hi, lo)) => Some(BitSel::Range { hi, lo }),
-                    Some(Sel::Expr(Expr::Lit {
-                        value: BitLiteral::Unsized(i),
-                        ..
-                    })) => Some(BitSel::Index(i as u32)),
-                    Some(Sel::Expr(index)) => {
-                        return Expr::DynIndex {
+            .then(sel.clone().then(sel.or_not()).or_not())
+            .validate(
+                |(name, sels): (&str, Option<(Sel, Option<Sel>)>), e, emitter| {
+                    let name = name.to_string();
+                    let span = to_span(e.span());
+                    match sels {
+                        None => Expr::Ref {
                             name,
-                            index: Box::new(index),
+                            sel: None,
                             span,
+                        },
+                        Some((sel1, None)) => match sel1 {
+                            Sel::Range(hi, lo) => Expr::Ref {
+                                name,
+                                sel: Some(BitSel::Range { hi, lo }),
+                                span,
+                            },
+                            Sel::Expr(Expr::Lit {
+                                value: BitLiteral::Unsized(i),
+                                ..
+                            }) => Expr::Ref {
+                                name,
+                                sel: Some(BitSel::Index(i as u32)),
+                                span,
+                            },
+                            Sel::Expr(index) => Expr::DynIndex {
+                                name,
+                                index: Box::new(index),
+                                span,
+                            },
+                        },
+                        Some((sel1, Some(sel2))) => {
+                            let row = match sel1 {
+                                Sel::Range(_, _) => {
+                                    emitter.emit(Rich::custom(
+                                        e.span(),
+                                        "cannot slice outer dimension of 2D array",
+                                    ));
+                                    ArrayIndex::Static(0)
+                                }
+                                Sel::Expr(Expr::Lit {
+                                    value: BitLiteral::Unsized(i),
+                                    ..
+                                }) => ArrayIndex::Static(i as u32),
+                                Sel::Expr(index) => ArrayIndex::Dynamic(Box::new(index)),
+                            };
+                            let col = match sel2 {
+                                Sel::Range(hi, lo) => ColSel::Range { hi, lo },
+                                Sel::Expr(Expr::Lit {
+                                    value: BitLiteral::Unsized(i),
+                                    ..
+                                }) => ColSel::Bit(i as u32),
+                                Sel::Expr(index) => ColSel::Dynamic(Box::new(index)),
+                            };
+                            Expr::Index2D {
+                                name,
+                                row,
+                                col,
+                                span,
+                            }
                         }
                     }
-                };
-                Expr::Ref { name, sel, span }
-            });
+                },
+            );
 
         let parens = expr
             .clone()
@@ -444,33 +491,50 @@ pub fn decl_parser<'src>(
 
 pub fn stmt_parser<'src>(
 ) -> impl Parser<'src, &'src str, Stmt, extra::Err<Rich<'src, char>>> + Clone {
-    let ident = text::ident().padded().map(|s: &str| s.to_string());
+    let ident = text::ident().map(|s: &str| s.to_string());
     let uint = uint_parser().padded();
 
-    // target: name, name[i] or name[hi:lo]
+    // target: name, name[i], name[hi:lo], name[row][i], or name[row][hi:lo]
     let sel = uint
         .then(just(':').padded().ignore_then(uint).or_not())
-        .delimited_by(just('[').padded(), just(']').padded())
+        .delimited_by(just('[').padded(), just(']'))
         .map(|(a, b)| match b {
             Some(lo) => BitSel::Range { hi: a, lo },
             None => BitSel::Index(a),
         });
 
-    let lvalue = ident.then(sel.or_not()).map_with(|(name, sel), e| Lvalue {
-        name,
-        sel,
-        span: to_span(e.span()),
-    });
+    let lvalue =
+        ident
+            .then(sel.then(sel.or_not()).or_not())
+            .validate(|(name, sels), e, emitter| {
+                let span = to_span(e.span());
+                let sel = match sels {
+                    None => None,
+                    Some((s1, None)) => Some(LvalueSel::One(s1)),
+                    Some((BitSel::Index(row), Some(col))) => Some(LvalueSel::Two { row, col }),
+                    Some((BitSel::Range { .. }, Some(col))) => {
+                        emitter.emit(Rich::custom(
+                            e.span(),
+                            "cannot slice outer dimension of 2D array",
+                        ));
+                        Some(LvalueSel::Two { row: 0, col })
+                    }
+                };
+                Lvalue { name, sel, span }
+            });
 
-    lvalue
-        .then_ignore(just('=').padded())
-        .then(expr_parser())
-        .then_ignore(just(';').padded())
-        .map_with(|(lhs, rhs), e| Stmt {
-            lhs,
-            rhs,
-            span: to_span(e.span()),
-        })
+    text::whitespace().ignore_then(
+        lvalue
+            .then_ignore(just('=').padded())
+            .then(expr_parser())
+            .then_ignore(just(';'))
+            .map_with(|(lhs, rhs), e| Stmt {
+                lhs,
+                rhs,
+                span: to_span(e.span()),
+            })
+            .then_ignore(text::whitespace()),
+    )
 }
 
 pub fn program_parser<'src>(
@@ -814,7 +878,113 @@ mod tests {
     #[test]
     fn slice_assignment_target() {
         let p = parse_full("output y[3:0]; y[2:1] = 2'b10;");
-        assert_eq!(p.stmts[0].lhs.sel, Some(BitSel::Range { hi: 2, lo: 1 }));
+        assert_eq!(
+            p.stmts[0].lhs.sel,
+            Some(LvalueSel::One(BitSel::Range { hi: 2, lo: 1 }))
+        );
+    }
+
+    #[test]
+    fn lvalue_2d_index_and_slice() {
+        let p = parse_full("arr[0][3:1] = a; arr[2][0] = b;");
+        assert_eq!(
+            p.stmts[0].lhs.sel,
+            Some(LvalueSel::Two {
+                row: 0,
+                col: BitSel::Range { hi: 3, lo: 1 },
+            })
+        );
+        assert_eq!(
+            p.stmts[1].lhs.sel,
+            Some(LvalueSel::Two {
+                row: 2,
+                col: BitSel::Index(0),
+            })
+        );
+    }
+
+    #[test]
+    fn expr_2d_static_and_dynamic_indexing() {
+        match parse("arr[1][2]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Static(1),
+                col: ColSel::Bit(2),
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse("arr[1][3:0]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Static(1),
+                col: ColSel::Range { hi: 3, lo: 0 },
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse("arr[r][2]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Dynamic(_),
+                col: ColSel::Bit(2),
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse("arr[r][3:1]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Dynamic(_),
+                col: ColSel::Range { hi: 3, lo: 1 },
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse("arr[0][c + 1]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Static(0),
+                col: ColSel::Dynamic(_),
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse("arr[r][c]") {
+            Expr::Index2D {
+                name,
+                row: ArrayIndex::Dynamic(_),
+                col: ColSel::Dynamic(_),
+                ..
+            } => assert_eq!(name, "arr"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outer_range_in_2d_index_is_rejected() {
+        let src1 = "input a; output y; arr[1:0][2] = a; y = 0;";
+        let err = parse_program(src1, "bad2d.dsl").unwrap_err();
+        assert!(format!("{err}").contains("outer dimension"), "{err}");
+        if let crate::error::OptCellsError::ParseDsl { span, .. } = &err {
+            assert_eq!(&src1[span.as_range()], "arr[1:0][2]");
+        } else {
+            panic!("expected ParseDsl, got {err:?}");
+        }
+
+        let src2 = "input a; output y; y = arr[1:0][2];";
+        let err = parse_program(src2, "bad2d.dsl").unwrap_err();
+        assert!(format!("{err}").contains("outer dimension"), "{err}");
+        if let crate::error::OptCellsError::ParseDsl { span, .. } = &err {
+            assert_eq!(&src2[span.as_range()], "arr[1:0][2]");
+        } else {
+            panic!("expected ParseDsl, got {err:?}");
+        }
     }
 
     fn parse_full(src: &str) -> Program {

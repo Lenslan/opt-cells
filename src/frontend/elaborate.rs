@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::aig::{bitvec, Aig, Edge, NodeId};
 use crate::error::{OptCellsError, Span};
-use crate::frontend::ast::{BinOp, BitLiteral, BitSel, Decl, Expr, Program, Stmt, Width};
+use crate::frontend::ast::{
+    BinOp, BitLiteral, BitSel, Decl, Expr, LvalueSel, Program, Stmt, Width,
+};
 
 #[derive(Debug)]
 pub struct ElabResult {
@@ -262,6 +264,9 @@ impl Elaborator {
                 self.ty(index)?;
                 Ok(Ty::sized(1))
             }
+            Expr::Index2D { span, .. } => {
+                Err(self.err("2D array indexing not yet implemented", *span))
+            }
             Expr::Not { inner, .. } => {
                 self.ty(inner)?;
                 Ok(Ty::sized(1))
@@ -363,6 +368,9 @@ impl Elaborator {
                 let index_bits = self.eval(index, index_width)?;
                 let bit = bitvec::select(&mut self.aig, &table, &index_bits);
                 Ok(bitvec::resize(&self.aig, vec![bit], w))
+            }
+            Expr::Index2D { span, .. } => {
+                Err(self.err("2D array indexing not yet implemented", *span))
             }
             Expr::Not { inner, .. } => {
                 let truth = self.eval_bool(inner)?;
@@ -503,7 +511,7 @@ impl Elaborator {
             if self.decl_widths.contains_key(name) {
                 continue;
             }
-            let Some(sel) = s.lhs.sel else {
+            let Some(LvalueSel::One(sel)) = s.lhs.sel else {
                 continue;
             };
             let (lo, hi) = match sel {
@@ -536,8 +544,16 @@ impl Elaborator {
         }
         let is_intermediate = self.intermediates.contains(name);
 
+        let bit_sel = match s.lhs.sel {
+            None => None,
+            Some(LvalueSel::One(sel)) => Some(sel),
+            Some(LvalueSel::Two { .. }) => {
+                return Err(self.err("2D array assignment not yet implemented", s.lhs.span));
+            }
+        };
+
         // (internal name, display label) of every bit driven, LSB first.
-        let targets: Vec<(String, String)> = match (target_w, s.lhs.sel) {
+        let targets: Vec<(String, String)> = match (target_w, bit_sel) {
             (Width::Bit, None) => vec![(name.clone(), name.clone())],
             (Width::Bit, Some(_)) => {
                 return Err(self.err(
