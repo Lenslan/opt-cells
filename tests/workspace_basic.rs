@@ -487,3 +487,224 @@ fn constant_outputs_are_a_zero_cell_corner_case() {
     assert!(case.tcl.trim().is_empty(), "{}", case.tcl);
     assert_case_is_consistent(&case);
 }
+
+#[test]
+fn four_to_one_dynamic_index_maps_to_single_mux4() {
+    let case = map_inline(
+        r#"
+input a[3:0], idx[1:0];
+output y;
+y = a[idx];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 1, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from(["MUX4D0BWP7T40P140".to_string()])
+    );
+    assert_case_is_consistent(&case);
+}
+
+#[test]
+fn eight_to_one_dynamic_index_maps_to_two_mux4_and_one_mux2() {
+    let case = map_inline(
+        r#"
+input a[7:0], idx[2:0];
+output y;
+y = a[idx];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 3, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from([
+            "MUX4D0BWP7T40P140".to_string(),
+            "MUX2D0BWP7T40P140".to_string(),
+        ])
+    );
+    assert_case_is_consistent(&case);
+}
+
+#[test]
+fn sixteen_to_one_dynamic_index_with_overflow_maps_to_six_cells() {
+    let case = map_inline(
+        r#"
+input fifoMem[15:0], fifoRdPtr[4:0];
+output status;
+status = fifoMem[fifoRdPtr[4:0]];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 6, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from([
+            "MUX4D0BWP7T40P140".to_string(),
+            "INR2D0BWP7T40P140".to_string(),
+        ])
+    );
+    assert_tcl_matches_netlist(&case);
+    assert_default_names_are_well_formed(&case);
+
+    // Exhaustively test all 32 index values with a few distinct data patterns.
+    let pi_names = primary_input_names(&case.original_aig);
+    for data_pattern in [0x0000u16, 0xFFFF, 0xA55A, 0x1234, 0x8001] {
+        for idx in 0u8..32 {
+            let mut assignment = HashMap::new();
+            for name in &pi_names {
+                if let Some(bit) = name.strip_prefix("fifoMem__") {
+                    let b: u32 = bit.parse().unwrap();
+                    assignment.insert(name.clone(), ((data_pattern >> b) & 1) == 1);
+                } else if let Some(bit) = name.strip_prefix("fifoRdPtr__") {
+                    let b: u32 = bit.parse().unwrap();
+                    assignment.insert(name.clone(), ((idx >> b) & 1) == 1);
+                }
+            }
+            let expected = common::simulate_aig(&case.original_aig, &assignment);
+            let actual =
+                common::simulate_netlist(&case.mapped_aig, &case.lib, &case.netlist, &assignment);
+            assert_eq!(expected, actual, "data={data_pattern:#06x} idx={idx}");
+        }
+    }
+}
+
+#[test]
+fn inverted_four_to_one_dynamic_index_maps_to_mux4_plus_inv() {
+    let case = map_inline(
+        r#"
+input a[3:0], idx[1:0];
+output y;
+y = !a[idx];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 2, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from([
+            "MUX4D0BWP7T40P140".to_string(),
+            "INVD0BWP7T40P140".to_string(),
+        ])
+    );
+    assert_case_is_consistent(&case);
+}
+
+#[test]
+fn array2d_four_row_dynamic_index_maps_to_one_mux4_per_bit() {
+    let case = map_inline(
+        r#"
+input user_idx_old[1:0], cfg_ru0[3:0], cfg_ru1[3:0], cfg_ru2[3:0], cfg_ru3[3:0];
+output user_idx_new[3:0];
+cfg_arr0[0][3:0] = cfg_ru0[3:0];
+cfg_arr0[1][3:0] = cfg_ru1[3:0];
+cfg_arr0[2][3:0] = cfg_ru2[3:0];
+cfg_arr0[3][3:0] = cfg_ru3[3:0];
+user_idx_new = cfg_arr0[user_idx_old];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 4, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from(["MUX4D0BWP7T40P140".to_string()])
+    );
+    assert_tcl_matches_netlist(&case);
+    assert_default_names_are_well_formed(&case);
+}
+
+#[test]
+fn chained_ternary_four_to_one_maps_to_single_mux4() {
+    let case = map_inline(
+        r#"
+input a[3:0], idx[1:0];
+output y;
+y = (idx == 2'd0) ? a[0] : (idx == 2'd1) ? a[1] : (idx == 2'd2) ? a[2] : a[3];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 1, "{}", case.tcl);
+    assert_eq!(
+        used_cell_names(&case),
+        HashSet::from(["MUX4D0BWP7T40P140".to_string()])
+    );
+    assert_case_is_consistent(&case);
+}
+
+#[test]
+fn adding_mux4_strictly_reduces_dynamic_index_cell_count() {
+    let dsl = r#"
+input a[15:0], idx[3:0];
+output y;
+y = a[idx];
+"#;
+    let prog = parser::parse_program(dsl, "inline.dsl").unwrap();
+    let elab = elaborate::elaborate(&prog, "inline.dsl", dsl).unwrap();
+    let full_lib = load_library(&workspace_basic_lib_path()).unwrap();
+    let without_mux4 = CellLib {
+        cells: full_lib
+            .cells
+            .iter()
+            .filter(|c| !c.name.starts_with("MUX4"))
+            .cloned()
+            .collect(),
+        notes: vec![],
+    };
+
+    let nl_without = map_aig(&elab.aig, &without_mux4).unwrap();
+    let nl_with = map_aig(&elab.aig, &full_lib).unwrap();
+
+    assert_eq!(nl_without.total_cells, 15);
+    assert_eq!(nl_with.total_cells, 5);
+}
+
+#[test]
+fn complex_dependent_index_netlist_is_functionally_equivalent() {
+    // Same structure as workspace/test.dsl (dependent selector bits where some entries are unreachable).
+    let case = map_inline(
+        r#"
+input wr_ptr[3:0], rd_ptr[3:0], fsm_cs[3:0], fifoMem[7:0], mode, rst, ac6, trigger;
+output done;
+empty = wr_ptr == rd_ptr;
+update = fsm_cs == 0 & ~empty;
+status = fifoMem[rd_ptr[2:0]];
+mux_config = mode & update & status & rst & ac6 & trigger;
+useridx[3:0] = {empty, update, mux_config};
+done = fifoMem[useridx];
+"#,
+    );
+
+    assert_eq!(case.netlist.total_cells, 15, "{}", case.tcl);
+    assert_tcl_matches_netlist(&case);
+    assert_default_names_are_well_formed(&case);
+
+    // Deterministic randomized equivalence check across 2000 input vectors (including empty==1 and empty==0).
+    let pi_names = primary_input_names(&case.original_aig);
+    let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
+    for step in 0..2000u64 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut assignment = HashMap::new();
+        for (i, name) in pi_names.iter().enumerate() {
+            assignment.insert(name.clone(), ((rng >> (i % 64)) & 1) == 1);
+        }
+        // Force wr_ptr == rd_ptr on 1/4 of iterations and fsm_cs == 0 on 1/4 to thoroughly hit all branches.
+        if step % 4 == 0 {
+            for b in 0..4 {
+                let v = assignment[&format!("rd_ptr__{b}")];
+                assignment.insert(format!("wr_ptr__{b}"), v);
+            }
+        }
+        if step % 4 == 1 {
+            for b in 0..4 {
+                assignment.insert(format!("fsm_cs__{b}"), false);
+            }
+        }
+        let expected = common::simulate_aig(&case.original_aig, &assignment);
+        let actual =
+            common::simulate_netlist(&case.mapped_aig, &case.lib, &case.netlist, &assignment);
+        assert_eq!(expected, actual, "mismatch at step {step}");
+    }
+}

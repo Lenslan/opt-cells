@@ -73,14 +73,14 @@ pub fn run(
                 uid,
                 cell_id: CellId(inv_id),
                 aig_node: node,
-                output_negated: true,
+                output_negated: neg,
                 pin_inputs: vec![PinInput {
                     leaf: node,
-                    leaf_negated: false,
+                    leaf_negated: !neg,
                 }],
             });
             required.insert((node, neg), Some(uid));
-            queue.push_back((node, false));
+            queue.push_back((node, !neg));
         } else {
             let cut = &cuts[node.0 as usize][choice.cut_index];
             let uid = uid_counter;
