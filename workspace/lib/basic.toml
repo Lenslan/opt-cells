@@ -169,6 +169,12 @@ output = "Z"
 function = "(I1 & S) | (I0 & !S)"
 
 [[cell]]
+name = "MUX4D0BWP7T40P140"
+inputs = ["I0", "I1", "I2", "I3", "S0", "S1"]
+output = "Z"
+function = "(I3 & S0 & S1) | (I2 & !S0 & S1) | (I1 & S0 & !S1) | (I0 & !S0 & !S1)"
+
+[[cell]]
 name = "MUX2ND0BWP7T40P140"
 inputs = ["I0", "I1", "S"]
 output = "ZN"
