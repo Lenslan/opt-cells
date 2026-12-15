@@ -1,0 +1,41 @@
+{
+  "name": "opt-cells-dsl",
+  "displayName": "Opt Cells DSL",
+  "description": "Editing support for opt-cells logic files, including the Rust language server.",
+  "publisher": "opt-cells",
+  "version": "0.2.0",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "contributes": {
+    "configurationDefaults": {
+      "[opt-cells-dsl]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
+    "languages": [
+      {
+        "id": "opt-cells-dsl",
+        "aliases": ["Opt Cells DSL"],
+        "extensions": [".dsl"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "opt-cells-dsl",
+        "scopeName": "source.opt-cells-dsl",
+        "path": "./syntax.tmLanguage.json"
+      }
+    ]
+  },
+  "scripts": {
+    "prepackage:windows": "cargo build --locked --release --bin opt-cells-lsp && node -e \"require('node:fs').copyFileSync('../../target/release/opt-cells-lsp.exe', 'opt-cells-lsp.exe')\"",
+    "package:windows": "npx --yes --ignore-scripts --package=@vscode/vsce@4.1.1 -- vsce package --target win32-x64 --allow-missing-repository --skip-license --out ../../target/release/opt-cells-dsl.vsix"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  }
+}

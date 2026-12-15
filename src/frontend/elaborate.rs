@@ -6,6 +6,9 @@ use crate::frontend::ast::{
     ArrayIndex, BinOp, BitLiteral, BitSel, ColSel, Decl, Expr, LvalueSel, Program, Stmt, Width,
 };
 
+mod check;
+pub use check::{check_program, CheckResult};
+
 #[derive(Debug)]
 pub struct ElabResult {
     pub aig: Aig,
@@ -51,7 +54,7 @@ impl Ty {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignalShape {
+pub enum SignalShape {
     Bit,
     Vector {
         hi: u32,
@@ -100,7 +103,10 @@ fn bit_label_2d(name: &str, r: u32, b: u32) -> String {
     format!("{}[{}][{}]", name, r, b)
 }
 
+#[derive(Default)]
 struct Elaborator {
+    /// In check-only mode, track driven ranges without allocating per-bit AIG nodes.
+    drivers: Option<check::Drivers>,
     aig: Aig,
     decl_shapes: HashMap<String, SignalShape>,
     inputs: HashSet<String>,
@@ -125,6 +131,13 @@ impl Elaborator {
         }
     }
 
+    fn declare(&mut self, d: &Decl) -> Result<(), OptCellsError> {
+        match d {
+            Decl::Input { name, width, span } => self.declare_input(name, *width, *span),
+            Decl::Output { name, width, span } => self.declare_output(name, *width, *span),
+        }
+    }
+
     fn declare_input(&mut self, name: &str, w: Width, span: Span) -> Result<(), OptCellsError> {
         if self.decl_shapes.contains_key(name) {
             return Err(self.err(format!("duplicate input declaration: {}", name), span));
@@ -132,6 +145,9 @@ impl Elaborator {
         self.decl_shapes
             .insert(name.to_string(), SignalShape::from(w));
         self.inputs.insert(name.to_string());
+        if self.drivers.is_some() {
+            return Ok(());
+        }
         match w {
             Width::Bit => {
                 let e = self.aig.add_input(name);
@@ -438,14 +454,16 @@ impl Elaborator {
                         )),
                         Some(BitSel::Index(r)) => {
                             self.check_row_bounds(r, row_lo, row_hi, *span)?;
-                            Ok(Ty::sized(self.range_width(bit_lo, bit_hi, *span)?))
+                            let width = self.range_width(bit_lo, bit_hi, *span)?;
+                            self.check_read(name, (r, r), (bit_lo, bit_hi), *span)?;
+                            Ok(Ty::sized(width))
                         }
                     };
                 }
-                Ok(match self.resolve_sel(name, *sel, *span)? {
-                    None => Ty::sized(1),
-                    Some((lo, hi)) => Ty::sized(self.range_width(lo, hi, *span)?),
-                })
+                let bits = self.resolve_sel(name, *sel, *span)?.unwrap_or((0, 0));
+                let width = self.range_width(bits.0, bits.1, *span)?;
+                self.check_read(name, (0, 0), bits, *span)?;
+                Ok(Ty::sized(width))
             }
             Expr::DynIndex { name, index, span } => {
                 let shape = self
@@ -458,13 +476,21 @@ impl Elaborator {
                         format!("signal '{}' is single-bit; cannot index", name),
                         *span,
                     )),
-                    SignalShape::Vector { .. } => {
+                    SignalShape::Vector { hi, lo } => {
                         self.ty(index)?;
+                        self.check_read(name, (0, 0), (lo.min(hi), lo.max(hi)), *span)?;
                         Ok(Ty::sized(1))
                     }
-                    SignalShape::Array2D { bit_hi, bit_lo, .. } => {
+                    SignalShape::Array2D {
+                        row_hi,
+                        row_lo,
+                        bit_hi,
+                        bit_lo,
+                    } => {
                         self.ty(index)?;
-                        Ok(Ty::sized(self.range_width(bit_lo, bit_hi, *span)?))
+                        let width = self.range_width(bit_lo, bit_hi, *span)?;
+                        self.check_read(name, (row_lo, row_hi), (bit_lo, bit_hi), *span)?;
+                        Ok(Ty::sized(width))
                     }
                 }
             }
@@ -494,12 +520,16 @@ impl Elaborator {
                         *span,
                     ));
                 };
-                match row {
-                    ArrayIndex::Static(r) => self.check_row_bounds(*r, row_lo, row_hi, *span)?,
+                let rows = match row {
+                    ArrayIndex::Static(r) => {
+                        self.check_row_bounds(*r, row_lo, row_hi, *span)?;
+                        (*r, *r)
+                    }
                     ArrayIndex::Dynamic(idx) => {
                         self.ty(idx)?;
+                        (row_lo, row_hi)
                     }
-                }
+                };
                 match col {
                     ColSel::Bit(b) => {
                         if *b < bit_lo || *b > bit_hi {
@@ -508,6 +538,7 @@ impl Elaborator {
                                 *span,
                             ));
                         }
+                        self.check_read(name, rows, (*b, *b), *span)?;
                         Ok(Ty::sized(1))
                     }
                     ColSel::Range { hi, lo } => {
@@ -521,10 +552,13 @@ impl Elaborator {
                                 *span,
                             ));
                         }
-                        Ok(Ty::sized(self.range_width(l2, h2, *span)?))
+                        let width = self.range_width(l2, h2, *span)?;
+                        self.check_read(name, rows, (l2, h2), *span)?;
+                        Ok(Ty::sized(width))
                     }
                     ColSel::Dynamic(idx) => {
                         self.ty(idx)?;
+                        self.check_read(name, rows, (bit_lo, bit_hi), *span)?;
                         Ok(Ty::sized(1))
                     }
                 }
@@ -821,20 +855,27 @@ impl Elaborator {
             ));
         }
         let width = rhs_ty.natural;
+        let shape = if width == 1 {
+            SignalShape::Bit
+        } else {
+            SignalShape::Vector {
+                hi: width - 1,
+                lo: 0,
+            }
+        };
+        if let Some(drivers) = &mut self.drivers {
+            drivers.insert(name, 0, 0, width - 1);
+            self.decl_shapes.insert(name.clone(), shape);
+            self.intermediates.insert(name.clone());
+            return Ok(());
+        }
         let bits = self.eval(&s.rhs, width)?;
         self.intermediates.insert(name.clone());
+        self.decl_shapes.insert(name.clone(), shape);
         if width == 1 {
-            self.decl_shapes.insert(name.clone(), SignalShape::Bit);
             self.signals.insert(name.clone(), bits[0]);
             self.record_net_alias(name.clone(), bits[0]);
         } else {
-            self.decl_shapes.insert(
-                name.clone(),
-                SignalShape::Vector {
-                    hi: width - 1,
-                    lo: 0,
-                },
-            );
             for (i, bit) in bits.into_iter().enumerate() {
                 let i = i as u32;
                 self.signals.insert(bit_key(name, i), bit);
@@ -980,6 +1021,9 @@ impl Elaborator {
             };
             let lhs_width = self.range_width(lo, hi, s.lhs.span)?;
             self.check_assign_width(lhs_width, rhs_ty, s.span)?;
+            if self.drivers.is_some() {
+                return self.check_write(s, row, lo, hi);
+            }
             for b in lo..=hi {
                 if self.signals_2d.contains_key(&(name.clone(), row, b)) {
                     return Err(self.err(
@@ -1015,9 +1059,8 @@ impl Elaborator {
             }
         };
 
-        // (internal name, display label) of every bit driven, LSB first.
-        let targets: Vec<(String, String)> = match (target_shape, bit_sel) {
-            (SignalShape::Bit, None) => vec![(name.clone(), name.clone())],
+        let (lo, hi) = match (target_shape, bit_sel) {
+            (SignalShape::Bit, None) => (0, 0),
             (SignalShape::Bit, Some(_)) => {
                 return Err(self.err(
                     format!(
@@ -1027,19 +1070,25 @@ impl Elaborator {
                     s.lhs.span,
                 ))
             }
-            (SignalShape::Vector { .. }, sel) => {
-                let (lo, hi) = self
-                    .resolve_sel(name, sel, s.lhs.span)?
-                    .expect("vector signal resolves to a range");
-                (lo..=hi)
-                    .map(|i| (bit_key(name, i), bit_label(name, i)))
-                    .collect()
-            }
+            (SignalShape::Vector { .. }, sel) => self
+                .resolve_sel(name, sel, s.lhs.span)?
+                .expect("vector signal resolves to a range"),
             (SignalShape::Array2D { .. }, _) => unreachable!("handled above"),
         };
 
-        let lhs_width = targets.len() as u32;
+        let lhs_width = self.range_width(lo, hi, s.lhs.span)?;
         self.check_assign_width(lhs_width, rhs_ty, s.span)?;
+        if self.drivers.is_some() {
+            return self.check_write(s, 0, lo, hi);
+        }
+        // (internal name, display label) of every bit driven, LSB first.
+        let targets: Vec<_> = if target_shape == SignalShape::Bit {
+            vec![(name.clone(), name.clone())]
+        } else {
+            (lo..=hi)
+                .map(|i| (bit_key(name, i), bit_label(name, i)))
+                .collect()
+        };
 
         if is_intermediate {
             if let Some((_, label)) = targets
@@ -1086,23 +1135,12 @@ pub fn elaborate(
     source_text: &str,
 ) -> Result<ElabResult, OptCellsError> {
     let mut el = Elaborator {
-        aig: Aig::new(),
-        decl_shapes: HashMap::new(),
-        inputs: HashSet::new(),
-        signals: HashMap::new(),
-        signals_2d: HashMap::new(),
-        intermediates: HashSet::new(),
-        assigned_outputs: HashSet::new(),
-        display: HashMap::new(),
-        net_aliases: HashMap::new(),
         source_name: source_name.into(),
         source_text: source_text.into(),
+        ..Default::default()
     };
     for d in &program.decls {
-        match d {
-            Decl::Input { name, width, span } => el.declare_input(name, *width, *span)?,
-            Decl::Output { name, width, span } => el.declare_output(name, *width, *span)?,
-        }
+        el.declare(d)?;
     }
     el.prescan_intermediates(&program.stmts);
     for s in &program.stmts {

@@ -442,8 +442,8 @@ pub fn expr_parser<'src>(
     })
 }
 
-pub fn decl_parser<'src>(
-) -> impl Parser<'src, &'src str, Vec<Decl>, extra::Err<Rich<'src, char>>> + Clone {
+fn one_decl<'src>() -> impl Parser<'src, &'src str, Vec<Decl>, extra::Err<Rich<'src, char>>> + Clone
+{
     let ident = text::ident().padded().map(|s: &str| s.to_string());
     let uint = uint_parser().padded();
 
@@ -490,6 +490,11 @@ pub fn decl_parser<'src>(
         .then_ignore(just(';').padded());
 
     choice((one_input, one_output))
+}
+
+pub fn decl_parser<'src>(
+) -> impl Parser<'src, &'src str, Vec<Decl>, extra::Err<Rich<'src, char>>> + Clone {
+    one_decl()
         .repeated()
         .collect::<Vec<Vec<Decl>>>()
         .map(|v| v.into_iter().flatten().collect())
@@ -553,15 +558,79 @@ pub fn program_parser<'src>(
         .map(|(decls, stmts)| Program { decls, stmts })
 }
 
+/// Recover at semicolons so unfinished statements don't hide unrelated symbols.
+/// Input must already have its comments masked. The CLI stays fail-fast.
+pub fn parse_recovering(code: &str) -> (Program, Vec<(MySpan, String)>) {
+    enum Item {
+        Ports(Vec<Decl>, MySpan),
+        Assignment(Stmt),
+        Invalid(MySpan),
+    }
+    let skip = none_of(';')
+        .repeated()
+        .at_least(1)
+        .then_ignore(just(';').or_not())
+        .or(just(';').ignored())
+        .map_with(|_, e| Item::Invalid(to_span(e.span())));
+    let item = choice((
+        one_decl().map_with(|ports, e| Item::Ports(ports, to_span(e.span()))),
+        stmt_parser().map(Item::Assignment),
+    ))
+    .recover_with(via_parser(skip))
+    .then_ignore(text::whitespace());
+    let (items, errors) = text::whitespace()
+        .ignore_then(item.repeated().collect::<Vec<_>>())
+        .parse(code)
+        .into_output_errors();
+    let mut errors: Vec<_> = errors
+        .into_iter()
+        .map(|err| (to_span(*err.span()), err.reason().to_string()))
+        .collect();
+    let mut program = Program {
+        decls: Vec::new(),
+        stmts: Vec::new(),
+    };
+    let mut saw_assignment = false;
+    for item in items.unwrap_or_default() {
+        match item {
+            Item::Ports(ports, span) => {
+                if saw_assignment {
+                    errors.push((span, "declarations must precede assignments".into()));
+                }
+                program.decls.extend(ports);
+            }
+            Item::Assignment(s) => {
+                saw_assignment = true;
+                program.stmts.push(s);
+            }
+            Item::Invalid(span) => {
+                saw_assignment = true;
+                // Keep the recovery span available for future diagnostics.
+                let _ = span;
+            }
+        }
+    }
+    (program, errors)
+}
+
+pub struct MaskedSource {
+    pub code: String,
+    pub comments: Vec<MySpan>,
+    pub unterminated: Option<MySpan>,
+}
+
 /// Replace `// ...` and `/* ... */` comments with ASCII spaces while preserving
 /// every `\r` and `\n` and exact byte length (including across multi-byte UTF-8
 /// comment text), so downstream parser spans index directly into `source`.
-fn strip_comments(source: &str, source_name: &str) -> Result<String, crate::error::OptCellsError> {
+pub fn mask_comments(source: &str) -> MaskedSource {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut comments = Vec::new();
+    let mut unterminated = None;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
             out.push(b' ');
             out.push(b' ');
             i += 2;
@@ -569,6 +638,7 @@ fn strip_comments(source: &str, source_name: &str) -> Result<String, crate::erro
                 out.push(if bytes[i] == b'\r' { b'\r' } else { b' ' });
                 i += 1;
             }
+            comments.push(MySpan::new(start, i));
         } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             let start = i;
             out.push(b' ');
@@ -587,13 +657,9 @@ fn strip_comments(source: &str, source_name: &str) -> Result<String, crate::erro
                 out.push(if b == b'\n' || b == b'\r' { b } else { b' ' });
                 i += 1;
             }
+            comments.push(MySpan::new(start, i));
             if !closed {
-                return Err(crate::error::OptCellsError::ParseDsl {
-                    message: "unterminated block comment".into(),
-                    span: MySpan::new(start, start + 2),
-                    source_name: source_name.into(),
-                    source_text: source.into(),
-                });
+                unterminated = Some(MySpan::new(start, start + 2));
             }
         } else {
             out.push(bytes[i]);
@@ -602,16 +668,28 @@ fn strip_comments(source: &str, source_name: &str) -> Result<String, crate::erro
     }
     // We only ever replace ASCII delimiters and whole comment runs (bounded by
     // ASCII `//`, `/*`, `*/`, `\n`) with single-byte ASCII spaces.
-    Ok(String::from_utf8(out).expect("strip_comments preserves UTF-8"))
+    MaskedSource {
+        code: String::from_utf8(out).expect("mask_comments preserves UTF-8"),
+        comments,
+        unterminated,
+    }
 }
 
 pub fn parse_program(
     source: &str,
     source_name: &str,
 ) -> Result<Program, crate::error::OptCellsError> {
-    let cleaned = strip_comments(source, source_name)?;
+    let cleaned = mask_comments(source);
+    if let Some(span) = cleaned.unterminated {
+        return Err(crate::error::OptCellsError::ParseDsl {
+            message: "unterminated block comment".into(),
+            span,
+            source_name: source_name.into(),
+            source_text: source.into(),
+        });
+    }
     let parsed = program_parser()
-        .parse(cleaned.as_str())
+        .parse(cleaned.code.as_str())
         .into_result()
         .map_err(|errs| {
             let first = errs.into_iter().next().unwrap();

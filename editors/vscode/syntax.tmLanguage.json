@@ -1,0 +1,11 @@
+{
+  "scopeName": "source.opt-cells-dsl",
+  "patterns": [
+    { "name": "comment.line.double-slash.opt-cells", "match": "//.*$" },
+    { "name": "comment.block.opt-cells", "begin": "/\\*", "end": "\\*/" },
+    { "name": "keyword.declaration.opt-cells", "match": "\\b(input|output)\\b(?!\\s*[=\\[])" },
+    { "name": "constant.numeric.opt-cells", "match": "\\b[0-9]+(?:'(?:[bB][01]+|[dD][0-9]+|[hH][0-9a-fA-F]+))?\\b" },
+    { "name": "keyword.operator.opt-cells", "match": "[!=<>]=|[!~&|^=<>?+*:-]" },
+    { "name": "variable.other.readwrite.opt-cells", "match": "[\\p{L}_][\\p{L}\\p{M}\\p{N}_]*" }
+  ]
+}

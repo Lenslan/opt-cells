@@ -7,6 +7,7 @@
 ## 主要功能
 
 - 支持命令行工具 `opt-cells`，也提供可复用的 Rust library pipeline。
+- 支持 DSL 语言服务器及 VS Code 扩展，见[编辑器配置](#编辑器配置windows-x64)。
 - 支持自定义 DSL 描述组合逻辑，包括 `//` / `/* ... */` 注释、标量/向量输入输出、位选择、动态下标 `bitmap[idx]`、位拼接 `{a, b}` 与重复拼接 `{N{a, b}}`、向量比较（`== != < <= > >=`）、无符号算术（`+ - *`）、多 bit 赋值、多 bit 中间信号（支持按位/切片赋值）、二维中间信号数组（`arr[i][j]`、`arr[i][hi:lo]`，支持静态/动态行列下标）和三目选择。
 - 支持 TOML 单元库，cell 的逻辑函数复用同一套表达式语法。
 - 基于 AIG、k-cut 枚举、NPN canonical matching 和两阶段 DP covering 进行 cell 映射。
@@ -22,6 +23,7 @@
 src/
   cli.rs                 # clap 命令行参数定义
   main.rs                # CLI 入口：读文件/stdin、运行 pipeline、写 stdout/文件
+  lsp/                   # 语言服务器、文档分析与编辑功能
   lib.rs                 # run_pipeline，对外复用入口
   error.rs               # 统一错误类型和 ariadne 诊断渲染
   frontend/
@@ -88,6 +90,90 @@ CLI 参数由 `clap` 生成，核心参数如下：
 | `-V, --version` | 显示版本 |
 
 仓库中没有 `./lib/basic.toml`，示例运行时建议显式传入 `-l`。
+
+## 编辑器配置（Windows x64）
+
+`opt-cells-lsp` 通过标准输入输出与编辑器通信。打开本地 `.dsl` 文件时由编辑器启动，提供语法和语义诊断、语义高亮、补全、悬停、定义、引用、同名符号高亮、大纲和重命名。分析范围是当前文件，无需加载单元库。生成 Tcl 仍使用 `opt-cells` 命令。
+
+### VS Code
+
+1. 在仓库根目录运行下面的 PowerShell 命令。已有 `target/release/opt-cells-dsl.vsix` 时可跳过前两行。首次打包需要 Rust、Node.js 22 或更高版本和 npm。
+
+   ```powershell
+   npm.cmd --prefix .\editors\vscode ci --ignore-scripts
+   npm.cmd --prefix .\editors\vscode run package:windows
+   code --install-extension .\target\release\opt-cells-dsl.vsix --force
+   code .\tests\fixtures\inputs\nand.dsl
+   ```
+
+2. 右下角应显示 **Opt Cells DSL**。如果已有其他扩展关联了 `.dsl`，单击语言模式，选择 **Opt Cells DSL**。也可以在设置的 `files.associations` 对象中加入 `"*.dsl": "opt-cells-dsl"`。
+3. 扩展内置语言服务器。更新服务器后，重新打包、安装，再执行 `Developer: Reload Window`。从扩展 0.2.0 开始，DSL 默认启用语义高亮。服务器启动前，扩展通过 TextMate 提供基础着色。
+
+### Winc
+
+1. 在仓库根目录运行 `cargo build --locked --release --bin opt-cells-lsp`。已有可执行文件时可跳过。
+2. 在 Windows 用户配置 `%APPDATA%\winc\config.json` 中合并以下字段，保留已有的 `editor`、`lsp.servers` 和其他语言配置。将命令中的路径改为本机的绝对路径。也可以在「设置 → 模块」开启语言服务器，然后在「设置 → 语言服务器」为 D 添加自定义命令。
+
+   ```json
+   {
+     "editor": {
+       "extensionLanguages": { "dsl": "d" }
+     },
+     "lsp": {
+       "enabled": true,
+       "commands": {
+         "d": "D:/rust-proj/opt-cells/target/release/opt-cells-lsp.exe --dsl-only"
+       }
+     }
+   }
+   ```
+
+3. 保存配置，重新打开 Winc 和 `tests/fixtures/inputs/nand.dsl`。若出现项目启用提示，确认程序路径后选择「启用」。单击状态栏的服务器可查看问题或重启服务。
+
+Winc 0.2.991 借用 D 模式启动服务器，状态栏显示 D 属于正常情况。服务器启动后，Winc 会把 DSL 语义高亮叠加到 D 的基础着色上。已有上述配置时，更新程序后重启语言服务器即可。若 Windows 在构建时提示程序被占用，先退出使用该程序的编辑器再构建。
+
+`--dsl-only` 让本服务器忽略其他后缀。若已有 D 语言服务器，请保留原命令并使用命令数组。Winc 只采用第一个支持语义高亮的服务器，其他 D 服务器也可能收到 `.dsl` 文件。执行 `cargo clean` 会删除 `target` 中的程序，之后需要重新构建。
+
+### 验证语法高亮
+
+将下面的内容保存为 `colors.dsl`。无需选中符号，服务器会自动标记关键字、注释、数字、运算符和信号。
+
+```text
+// 比较低四位
+input a, b, data[7:0];
+output y;
+tmp = a & b;
+y = tmp | (data[3:0] == 4'hF);
+```
+
+输入 `a`、`b`、`data` 标为只读参数（`parameter.readonly`），输出 `y` 标为属性（`property`），中间信号 `tmp` 标为变量（`variable`）。具体颜色由编辑器主题决定，部分主题会对不同类型使用相同颜色。
+
+在 VS Code 中，按 `Ctrl+Shift+P` 运行 `Developer: Inspect Editor Tokens and Scopes`，单击信号查看语义类型。若只有 TextMate 规则，请确认已更新扩展、语言模式为 **Opt Cells DSL**，且 `editor.semanticHighlighting.enabled` 已开启。想在深色主题下明确区分三类信号，可以把以下配置合并到 `settings.json`，规则仅作用于此 DSL。
+
+```json
+{
+  "editor.semanticTokenColorCustomizations": {
+    "rules": {
+      "parameter.readonly:opt-cells-dsl": "#4EC9B0",
+      "property:opt-cells-dsl": "#DCDCAA",
+      "variable:opt-cells-dsl": "#9CDCFE"
+    }
+  }
+}
+```
+
+### 验证诊断和补全
+
+把下面的内容保存为 `demo.dsl`。
+
+```text
+input a, b;
+output y;
+tmp = a & b;
+y = tmp | missing;
+```
+
+最后一行应提示 `undefined signal 'missing'`。删除 `missing`，在 `|` 后、分号前按 `Ctrl+Space`，应看到 `a`、`b` 和 `tmp`。选择 `a` 后错误消失。在 VS Code 中把光标移到最后一行的 `tmp`，按 `F12` 可跳到定义，按 `F2` 可重命名。
 
 ## 快速开始
 
